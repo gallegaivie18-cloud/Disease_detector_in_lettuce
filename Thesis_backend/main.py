@@ -34,7 +34,11 @@ ENABLE_LAN_READER = os.environ.get("ENABLE_LAN_READER", "0") == "1"
 # Set CAM_PUSH_TOKEN in both ESP32 code and Railway env vars if desired.
 CAM_PUSH_TOKEN = os.environ.get("CAM_PUSH_TOKEN", "")
 CAM_ONLINE_TIMEOUT = 10.0  # seconds without a pushed frame before marking camera offline
-CLIENT_IDLE_TIMEOUT = 12.0  # seconds without yielding a frame before ending client
+
+# While the camera is silent, a connected viewer stays connected and receives a
+# "waiting for camera" placeholder this often. The write also lets us detect a
+# viewer that has left (writing to a closed socket ends the generator).
+KEEPALIVE_INTERVAL = 1.0
 
 # How long to keep the session (and its disease total) alive after the last
 # viewer disconnects. A viewer who reconnects inside this window (page refresh,
@@ -1056,6 +1060,22 @@ active_clients = 0
 clients_lock = threading.Lock()
 
 
+def _make_placeholder_jpeg(text="Waiting for camera..."):
+    """Static image sent while the camera is silent, so the viewer stays
+    connected and a closed socket is detected on the next write."""
+    img = np.zeros((360, 640, 3), dtype=np.uint8)
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)
+    cv2.putText(
+        img, text, ((640 - tw) // 2, (360 + th) // 2),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA,
+    )
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+    return buf.tobytes() if ok else b""
+
+
+_PLACEHOLDER_JPEG = _make_placeholder_jpeg()
+
+
 def generate_frames():
     global active_clients
 
@@ -1069,7 +1089,7 @@ def generate_frames():
     print(f"[Stream] Client connected. Active: {active_clients}")
 
     last_yielded = -1
-    last_active_at = time.time()
+    last_sent_at = time.time()
 
     try:
         while True:
@@ -1083,12 +1103,17 @@ def generate_frames():
                     frame = latest_frame.copy()
 
             if frame is None:
-                if (now - last_active_at) >= CLIENT_IDLE_TIMEOUT:
-                    print(
-                        f"[Stream] Client inactive for {CLIENT_IDLE_TIMEOUT:.0f}s. Ending stream."
+                # Camera silent: stay connected, but keep writing to the socket.
+                # If the viewer is gone, this yield raises GeneratorExit and the
+                # finally block below cleans up.
+                if (now - last_sent_at) >= KEEPALIVE_INTERVAL and _PLACEHOLDER_JPEG:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + _PLACEHOLDER_JPEG + b"\r\n"
                     )
-                    break
-                time.sleep(0.02)
+                    last_sent_at = time.time()
+                else:
+                    time.sleep(0.02)
                 continue
 
             draw_tracks_and_summary(frame)
@@ -1100,12 +1125,11 @@ def generate_frames():
                 continue
 
             last_yielded = fid
-            last_active_at = time.time()
-
             yield (
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + buffer.tobytes() + b"\r\n"
             )
+            last_sent_at = time.time()
 
     except GeneratorExit:
         print("[Stream] Client closed connection.")
