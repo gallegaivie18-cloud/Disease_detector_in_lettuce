@@ -25,7 +25,7 @@ ESP32_CAM_URL = "http://192.168.1.119:81/stream"
 SUPABASE_URL = os.environ.get(
     "SUPABASE_URL", "https://isslbortjspiazoslkdu.supabase.co"
 )
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_secret_omRLJyMKoDkAhPKeTmsAtg_Yb05T48f")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_publishable_gmNf9QQAu3kEtyLf9EEv3w_lx0kxYRH")
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
 
