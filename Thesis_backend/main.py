@@ -289,6 +289,93 @@ def is_camera_online() -> bool:
         return (time.time() - last_frame_push_time) <= CAM_ONLINE_TIMEOUT
 
 
+# ---------- Camera connection verification ----------
+frame_times = deque(maxlen=30)   # arrival times of recent frames (for FPS)
+camera_source = None             # "push" (ESP32 over internet) or "lan" (reader thread)
+camera_frame_size = None         # (width, height) of the last valid frame
+cam_state_lock = threading.Lock()
+camera_connected_since = None    # when the camera last went from offline -> online
+_last_camera_online = False
+last_verify_time = 0.0           # last time the ESP32 called /cam_verify
+
+
+def _token_ok() -> bool:
+    """True if no token is configured, or the request carries the right one."""
+    if not CAM_PUSH_TOKEN:
+        return True
+    return request.headers.get("X-Cam-Token", "") == CAM_PUSH_TOKEN
+
+
+def _store_frame(frame, source):
+    """Single place where a new camera frame is stored (push or LAN reader)."""
+    global latest_frame, frame_id, last_frame_push_time, latest_frame_ts
+    global pushed_frames_count, camera_source, camera_frame_size
+    t = time.time()
+    with frame_lock:
+        latest_frame = frame
+        frame_id += 1
+        last_frame_push_time = t
+        latest_frame_ts = t
+        pushed_frames_count += 1
+        camera_source = source
+        camera_frame_size = (frame.shape[1], frame.shape[0])
+        frame_times.append(t)
+        return frame_id, pushed_frames_count
+
+
+def camera_fps() -> float:
+    with frame_lock:
+        ts = list(frame_times)
+    if len(ts) < 2 or (time.time() - ts[-1]) > CAM_ONLINE_TIMEOUT:
+        return 0.0
+    span = ts[-1] - ts[0]
+    return round((len(ts) - 1) / span, 2) if span > 0 else 0.0
+
+
+def camera_status() -> dict:
+    """Full camera connection report used by /cam_status, /cam_verify and /health."""
+    online = is_camera_online()
+    now = time.time()
+    with frame_lock:
+        last_push = last_frame_push_time
+        total = pushed_frames_count
+        source = camera_source
+        size = camera_frame_size
+    with cam_state_lock:
+        since = camera_connected_since
+        verify_t = last_verify_time
+    return {
+        "online": online,
+        "state": "connected" if online else ("disconnected" if total > 0 else "never_connected"),
+        "source": source,
+        "fps": camera_fps(),
+        "resolution": f"{size[0]}x{size[1]}" if size else None,
+        "last_push_age_seconds": round(now - last_push, 2) if last_push > 0 else None,
+        "connected_for_seconds": round(now - since, 1) if (online and since) else None,
+        "total_frames_pushed": total,
+        "last_verify_age_seconds": round(now - verify_t, 1) if verify_t > 0 else None,
+        "offline_after_seconds": CAM_ONLINE_TIMEOUT,
+    }
+
+
+def camera_monitor_thread():
+    """Watches the camera and logs every connect / disconnect."""
+    global camera_connected_since, _last_camera_online
+    while True:
+        online = is_camera_online()
+        with cam_state_lock:
+            changed = online != _last_camera_online
+            if changed:
+                _last_camera_online = online
+                camera_connected_since = time.time() if online else None
+        if changed:
+            if online:
+                print("[Camera] CONNECTED: receiving frames.")
+            else:
+                print(f"[Camera] DISCONNECTED: no frame for {CAM_ONLINE_TIMEOUT:.0f}s.")
+        time.sleep(1.0)
+
+
 # ======================================================================
 # Session state
 # ======================================================================
@@ -828,11 +915,7 @@ def reader_thread():
                         np.frombuffer(last_jpg, np.uint8), cv2.IMREAD_COLOR
                     )
                     if frame is not None:
-                        with frame_lock:
-                            latest_frame = frame
-                            frame_id += 1
-                            last_frame_push_time = time.time()
-                            latest_frame_ts = last_frame_push_time
+                        _store_frame(frame, "lan")
 
         except Exception as e:
             print(f"[Reader] Connection dropped: {e}. Reconnecting in {backoff}s...")
@@ -1073,7 +1156,8 @@ def _make_placeholder_jpeg(text="Waiting for camera..."):
     return buf.tobytes() if ok else b""
 
 
-_PLACEHOLDER_JPEG = _make_placeholder_jpeg()
+_PLACEHOLDER_WAITING_JPEG = _make_placeholder_jpeg("Waiting for camera...")
+_PLACEHOLDER_OFFLINE_JPEG = _make_placeholder_jpeg("Camera disconnected. Reconnecting...")
 
 
 def generate_frames():
@@ -1106,11 +1190,32 @@ def generate_frames():
                 # Camera silent: stay connected, but keep writing to the socket.
                 # If the viewer is gone, this yield raises GeneratorExit and the
                 # finally block below cleans up.
-                if (now - last_sent_at) >= KEEPALIVE_INTERVAL and _PLACEHOLDER_JPEG:
-                    yield (
-                        b"--frame\r\n"
-                        b"Content-Type: image/jpeg\r\n\r\n" + _PLACEHOLDER_JPEG + b"\r\n"
-                    )
+                if (now - last_sent_at) >= KEEPALIVE_INTERVAL:
+                    payload = None
+                    if is_camera_online():
+                        # Camera is connected but slow: re-send the latest frame
+                        # with boxes so the picture doesn't flash to a placeholder.
+                        with frame_lock:
+                            cur = latest_frame.copy() if latest_frame is not None else None
+                        if cur is not None:
+                            draw_tracks_and_summary(cur)
+                            ok, buf = cv2.imencode(
+                                ".jpg", cur, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
+                            )
+                            if ok:
+                                payload = buf.tobytes()
+                    if payload is None:
+                        with frame_lock:
+                            ever_connected = pushed_frames_count > 0
+                        payload = (
+                            _PLACEHOLDER_OFFLINE_JPEG if ever_connected
+                            else _PLACEHOLDER_WAITING_JPEG
+                        )
+                    if payload:
+                        yield (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n\r\n" + payload + b"\r\n"
+                        )
                     last_sent_at = time.time()
                 else:
                     time.sleep(0.02)
@@ -1249,11 +1354,36 @@ HTML_PAGE = """
         body { text-align: center; font-family: Arial, sans-serif; background: #121212; color: #ffffff; }
         h1 { margin-top: 30px; }
         img { border: 4px solid #444; border-radius: 8px; margin-top: 20px; max-width: 95%; }
+        .badge { display: inline-block; padding: 6px 14px; border-radius: 16px; font-size: 14px; background: #555; }
+        .badge.on { background: #1b8f3a; }
+        .badge.off { background: #b3261e; }
     </style>
 </head>
 <body>
     <h1>ESP32-CAM Lettuce Detection</h1>
+    <span id="cam" class="badge">Checking camera...</span>
+    <br>
     <img src="/video_feed" alt="YOLO Video Stream">
+    <script>
+        function updateCam() {
+            fetch('/cam_status').then(function (r) { return r.json(); }).then(function (d) {
+                var el = document.getElementById('cam');
+                if (d.online) {
+                    el.className = 'badge on';
+                    el.textContent = 'Camera connected - ' + d.fps + ' fps' + (d.resolution ? ' - ' + d.resolution : '');
+                } else {
+                    el.className = 'badge off';
+                    el.textContent = d.state === 'never_connected' ? 'Camera not connected yet' : 'Camera disconnected';
+                }
+            }).catch(function () {
+                var el = document.getElementById('cam');
+                el.className = 'badge off';
+                el.textContent = 'Backend unreachable';
+            });
+        }
+        updateCam();
+        setInterval(updateCam, 2000);
+    </script>
 </body>
 </html>
 """
@@ -1283,12 +1413,8 @@ def index():
 @app.route("/push_frame", methods=["POST"])
 def push_frame():
     """Receives live JPEG frames pushed over the internet by the ESP32-CAM."""
-    global latest_frame, frame_id, last_frame_push_time, pushed_frames_count, latest_frame_ts
-
-    if CAM_PUSH_TOKEN:
-        token = request.headers.get("X-Cam-Token", "")
-        if token != CAM_PUSH_TOKEN:
-            return jsonify({"error": "unauthorized"}), 401
+    if not _token_ok():
+        return jsonify({"error": "unauthorized"}), 401
 
     data = request.get_data()
     if not data:
@@ -1298,31 +1424,37 @@ def push_frame():
     if not is_valid_frame(frame):
         return jsonify({"error": "bad or too small image"}), 400
 
-    with frame_lock:
-        latest_frame = frame
-        frame_id += 1
-        last_frame_push_time = time.time()
-        latest_frame_ts = last_frame_push_time
-        pushed_frames_count += 1
-        count = pushed_frames_count
+    fid, count = _store_frame(frame, "push")
 
     if count % 50 == 1:
         print(f"[Push] Received frame #{count} ({frame.shape[1]}x{frame.shape[0]})")
 
-    return jsonify({"ok": True, "frame_id": frame_id})
+    return jsonify({"ok": True, "frame_id": fid})
+
+
+@app.route("/cam_verify", methods=["GET", "POST"])
+def cam_verify():
+    """Handshake for the ESP32 (call it on boot / before streaming). Confirms the
+    backend is reachable, the token is accepted, and reports camera state."""
+    global last_verify_time
+    if not _token_ok():
+        return jsonify({"ok": False, "error": "unauthorized: bad or missing X-Cam-Token"}), 401
+    with cam_state_lock:
+        last_verify_time = time.time()
+    print(f"[Camera] Verify handshake from {request.remote_addr}")
+    return jsonify({
+        "ok": True,
+        "backend": "reachable",
+        "token_required": bool(CAM_PUSH_TOKEN),
+        "model_loaded": model is not None,
+        "server_time": datetime.now().isoformat(timespec="seconds"),
+        "camera": camera_status(),
+    })
 
 
 @app.route("/cam_status")
 def cam_status():
-    with frame_lock:
-        last_push = last_frame_push_time
-        total_pushed = pushed_frames_count
-    age = round(time.time() - last_push, 2) if last_push > 0 else None
-    return jsonify({
-        "online": is_camera_online(),
-        "last_push_age_seconds": age,
-        "total_frames_pushed": total_pushed,
-    })
+    return jsonify(camera_status())
 
 
 @app.route("/video_feed")
@@ -1436,6 +1568,7 @@ def health():
         "status": "ok",
         "model_loaded": model is not None,
         "camera_online": is_camera_online(),
+        "camera": camera_status(),
         "session_active": active,
     })
 
@@ -1458,6 +1591,7 @@ def ensure_background_threads():
         if not _bg_threads_started:
             threading.Thread(target=inference_thread, daemon=True).start()
             threading.Thread(target=session_flush_thread, daemon=True).start()
+            threading.Thread(target=camera_monitor_thread, daemon=True).start()
             _bg_threads_started = True
 
 
