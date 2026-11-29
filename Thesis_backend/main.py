@@ -40,10 +40,9 @@ CAM_ONLINE_TIMEOUT = 10.0  # seconds without a pushed frame before marking camer
 # viewer that has left (writing to a closed socket ends the generator).
 KEEPALIVE_INTERVAL = 1.0
 
+# Only used when CONTINUOUS_MONITORING=0 (old viewer-based behavior).
 # How long to keep the session (and its disease total) alive after the last
-# viewer disconnects. A viewer who reconnects inside this window (page refresh,
-# network blip) continues the same totals; after it, the session is saved and
-# the next stream starts from zero. 0 = save and reset immediately.
+# viewer disconnects. 0 = save and reset immediately.
 SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 
 # ---------- Supabase ----------
@@ -94,8 +93,12 @@ MIN_GREEN_HEALTHY = float(os.environ.get("MIN_GREEN_HEALTHY", "0.40"))          
 MIN_GREEN_DISEASED = float(os.environ.get("MIN_GREEN_DISEASED", "0.15"))        # diseased = lesions allowed, leaf still green
 MIN_EDGE_DENSITY = float(os.environ.get("MIN_EDGE_DENSITY", "0.04"))            # curly/ruffled leaves have many edges
 
-SESSION_FLUSH_INTERVAL = 60  # seconds (optional periodic flush if enabled)
-ENABLE_PERIODIC_FLUSH = os.environ.get("ENABLE_PERIODIC_FLUSH", "0") == "1"
+# ---------- Continuous monitoring ----------
+# When on (default), detection/tracking/counting run all the time, whether or
+# not anyone has the page open. A record is saved every SESSION_FLUSH_INTERVAL.
+CONTINUOUS_MONITORING = os.environ.get("CONTINUOUS_MONITORING", "1") == "1"
+SESSION_FLUSH_INTERVAL = float(os.environ.get("SESSION_FLUSH_SECONDS", "300"))  # save a record every 5 min
+ENABLE_PERIODIC_FLUSH = CONTINUOUS_MONITORING or os.environ.get("ENABLE_PERIODIC_FLUSH", "0") == "1"
 MIN_CONFIRMED_TO_SAVE = 1
 
 # ---------- Box smoothing / display tuning ----------
@@ -524,10 +527,17 @@ def dedupe_detections(dets):
 def tracker_update(detections, now, frame_ts=None):
     """Global best-first matching: the strongest overlaps are paired first, so
     boxes keep the same ID/identity instead of swapping between neighbours."""
-    global next_track_id
+    global tracks, next_track_id
     if frame_ts is None:
         frame_ts = now
     with tracks_lock:
+        # Continuous mode runs 24/7, so drop unconfirmed noise tracks that
+        # were never seen again. Confirmed tracks are kept (they count).
+        tracks = [
+            t for t in tracks
+            if t.confirmed() or (now - t.last_seen) <= MEMORY_TIME
+        ]
+
         pairs = []
         for di, det in enumerate(detections):
             for ti, tr in enumerate(tracks):
@@ -729,11 +739,27 @@ def _cancel_end_timer():
             _end_timer = None
 
 
-def on_client_connected():
-    """Called when the FIRST viewer connects. If the previous viewer left only
-    moments ago (grace period still running), the same session continues with
-    its totals. Otherwise a brand-new session starts with every count at zero."""
+def _ensure_session_running():
+    """Continuous mode: the session runs whether or not anyone is watching."""
     global session_active, session_saved, session_start_time
+    with session_lock:
+        if not session_active:
+            session_active = True
+            session_saved = False
+            session_start_time = time.time()
+            print("[Session] Continuous monitoring session started.")
+
+
+def on_client_connected():
+    """Called when the FIRST viewer connects. In continuous mode this does
+    nothing except make sure the session is running. In viewer mode: if the
+    previous viewer left only moments ago (grace period still running), the same
+    session continues; otherwise a brand-new session starts at zero."""
+    global session_active, session_saved, session_start_time
+
+    if CONTINUOUS_MONITORING:
+        _ensure_session_running()
+        return
 
     with _end_timer_lock:
         grace_pending = _end_timer is not None
@@ -766,7 +792,7 @@ def on_client_connected():
 
 
 def _finalize_session():
-    """Saves and resets the session once nobody is watching."""
+    """Saves and resets the session once nobody is watching (viewer mode only)."""
     global session_active, session_saved, _end_timer
     with _end_timer_lock:
         _end_timer = None
@@ -790,6 +816,11 @@ def _finalize_session():
 
 def on_client_disconnected(last_client: bool):
     global _end_timer
+
+    # Continuous mode: viewers leaving never ends the session.
+    if CONTINUOUS_MONITORING:
+        return
+
     if not last_client:
         return
 
@@ -851,7 +882,8 @@ for _sig in (signal.SIGTERM, signal.SIGINT):
 
 
 def session_flush_thread():
-    global session_start_time
+    """Periodically saves a record and starts a fresh window. The session lock
+    is NOT held while saving (save_session_to_supabase takes it internally)."""
     while True:
         time.sleep(SESSION_FLUSH_INTERVAL)
         if not ENABLE_PERIODIC_FLUSH:
@@ -859,11 +891,11 @@ def session_flush_thread():
         with session_lock:
             if not session_active:
                 continue
-            saved = save_session_to_supabase(force=False)
-            if saved:
+        if save_session_to_supabase(force=False):   # lock NOT held here
+            with session_lock:
                 _reset_session_tracks_locked()
-                session_start_time = time.time()
-                print("[Session] Periodic flush complete. Window restarted.")
+                globals()["session_start_time"] = time.time()
+            print("[Session] Periodic flush complete. Window restarted.")
 
 
 # ======================================================================
@@ -1024,8 +1056,8 @@ def inference_thread():
             clean = detect_lettuce(frame)
             consecutive_errors = 0
 
-            # Only track while a livestream session is active. When nobody is
-            # watching, nothing is counted, so a new stream always starts at 0.
+            # Track while a session is active. In continuous mode the session
+            # is always active, so counting never depends on viewers.
             with session_lock:
                 active = session_active
             if active:
@@ -1570,6 +1602,7 @@ def health():
         "camera_online": is_camera_online(),
         "camera": camera_status(),
         "session_active": active,
+        "continuous_monitoring": CONTINUOUS_MONITORING,
     })
 
 
@@ -1593,6 +1626,8 @@ def ensure_background_threads():
             threading.Thread(target=session_flush_thread, daemon=True).start()
             threading.Thread(target=camera_monitor_thread, daemon=True).start()
             _bg_threads_started = True
+            if CONTINUOUS_MONITORING:
+                _ensure_session_running()
 
 
 ensure_background_threads()
