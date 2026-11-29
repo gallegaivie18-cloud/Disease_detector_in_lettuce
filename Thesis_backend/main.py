@@ -48,10 +48,10 @@ SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 
 # ---------- Supabase ----------
 SUPABASE_URL = os.environ.get(
-    "SUPABASE_URL", "https://jodqigqgnxiakhcdnzlw.supabase.co"
+    "SUPABASE_URL", "https://isslbortjspiazoslkdu.supabase.co"
 )
 SUPABASE_KEY = os.environ.get(
-    "SUPABASE_KEY", "sb_publishable_aBUBA9pGcHeCqoY7roQOeQ_x75IS62V"
+    "SUPABASE_KEY", "sb_publishable_gmNf9QQAu3kEtyLf9EEv3w_lx0kxYRH"
 )
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
