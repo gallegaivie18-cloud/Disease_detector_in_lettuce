@@ -1,9 +1,16 @@
+import os
+
+# Cap CPU threads BEFORE importing numpy/cv2/torch so inference can't starve
+# the web server that receives the ESP32 frames. Override in Railway if needed.
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+
 import atexit
 import signal
 import cv2
 import time
 import threading
-import os
 import json
 import numpy as np
 import requests
@@ -33,7 +40,10 @@ ENABLE_LAN_READER = os.environ.get("ENABLE_LAN_READER", "0") == "1"
 # Optional shared secret so random internet traffic cannot spoof ESP32 frames.
 # Set CAM_PUSH_TOKEN in both ESP32 code and Railway env vars if desired.
 CAM_PUSH_TOKEN = os.environ.get("CAM_PUSH_TOKEN", "")
-CAM_ONLINE_TIMEOUT = 10.0  # seconds without a pushed frame before marking camera offline
+
+# Seconds without a pushed frame before the camera is marked offline.
+# 30s so short Wi-Fi hiccups don't show as disconnects.
+CAM_ONLINE_TIMEOUT = float(os.environ.get("CAM_ONLINE_TIMEOUT", "30"))
 
 # While the camera is silent, a connected viewer stays connected and receives a
 # "waiting for camera" placeholder this often. The write also lets us detect a
@@ -68,8 +78,10 @@ if SUPABASE_KEY:
         print(f"[Supabase] Init failed: {e}")
 
 # ---------- Tuning & Automated Lettuce-Exclusive Filtering ----------
-INFER_INTERVAL = float(os.environ.get("INFER_INTERVAL", "0.0"))  # 0 = run as fast as the model allows
-INFER_IMGSZ = int(os.environ.get("INFER_IMGSZ", "480"))  # 416/320 = faster, 640 = more detail
+# Throttled so 24/7 inference leaves CPU free for receiving ESP32 frames.
+# 0.3s = about 3 checks/second, plenty for counting plants. 0 = as fast as possible.
+INFER_INTERVAL = float(os.environ.get("INFER_INTERVAL", "0.3"))
+INFER_IMGSZ = int(os.environ.get("INFER_IMGSZ", "320"))  # 320 = light, 480/640 = more detail
 JPEG_QUALITY = 75
 MEMORY_TIME = 15.0
 CHUNK_SIZE = 8192
@@ -1395,22 +1407,32 @@ HTML_PAGE = """
     <h1>ESP32-CAM Lettuce Detection</h1>
     <span id="cam" class="badge">Checking camera...</span>
     <br>
-    <img src="/video_feed" alt="YOLO Video Stream">
+    <img id="feed" alt="YOLO Video Stream">
     <script>
+        var img = document.getElementById('feed');
+        function startFeed() { img.src = '/video_feed?t=' + Date.now(); }
+        // If the video connection drops, reconnect automatically.
+        img.onerror = function () { setTimeout(startFeed, 2000); };
+        startFeed();
+
+        var wasOnline = false;
         function updateCam() {
             fetch('/cam_status').then(function (r) { return r.json(); }).then(function (d) {
                 var el = document.getElementById('cam');
                 if (d.online) {
                     el.className = 'badge on';
                     el.textContent = 'Camera connected - ' + d.fps + ' fps' + (d.resolution ? ' - ' + d.resolution : '');
+                    if (!wasOnline) startFeed();   // camera came back: restart the video
                 } else {
                     el.className = 'badge off';
                     el.textContent = d.state === 'never_connected' ? 'Camera not connected yet' : 'Camera disconnected';
                 }
+                wasOnline = d.online;
             }).catch(function () {
                 var el = document.getElementById('cam');
                 el.className = 'badge off';
                 el.textContent = 'Backend unreachable';
+                wasOnline = false;
             });
         }
         updateCam();
