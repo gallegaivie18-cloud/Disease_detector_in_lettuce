@@ -27,7 +27,7 @@ app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # reject uploads > 10 MB
 #    on Railway, which is the better option).
 MODEL_PATH = os.environ.get("MODEL_PATH", "best.pt")
 MODEL_URL = os.environ.get(
-    "MODEL_URL", "https://drive.google.com/drive/folders/1EXovnbKXD-91_cK-oRhX3ozvuxzDHrn_"
+    "MODEL_URL", "https://drive.google.com/file/d/1UdOJwjaNQ62hagbMkpn-SK6OqOGOcwaN/view?usp=sharing"
 ).strip()
 FORCE_REDOWNLOAD = os.environ.get("FORCE_REDOWNLOAD", "0") == "1"
 
