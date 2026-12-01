@@ -143,7 +143,10 @@ ENABLE_LAN_READER = os.environ.get("ENABLE_LAN_READER", "0") == "1"
 # Set CAM_PUSH_TOKEN in both ESP32 code and Railway env vars if desired.
 CAM_PUSH_TOKEN = os.environ.get("CAM_PUSH_TOKEN", "")
 CAM_ONLINE_TIMEOUT = 10.0  # seconds without a pushed frame before marking camera offline
-CLIENT_IDLE_TIMEOUT = 12.0  # seconds without yielding a frame before ending client
+# The live stream is never closed by the server because of a camera gap. While no new
+# frame arrives, the last frame is re-sent this often to keep the connection alive and
+# to notice when the app has really gone. The stream ends only when the app disconnects.
+STREAM_KEEPALIVE_SECONDS = float(os.environ.get("STREAM_KEEPALIVE_SECONDS", "1.0"))
 
 # How long to keep the session (and its disease total) alive after the last
 # viewer disconnects. A viewer who reconnects inside this window (page refresh,
@@ -1364,6 +1367,14 @@ active_clients = 0
 clients_lock = threading.Lock()
 
 
+def make_waiting_frame():
+    """Placeholder shown before the camera has sent its first frame."""
+    img = np.zeros((480, 640, 3), np.uint8)
+    cv2.putText(img, "Waiting for camera...", (150, 245), cv2.FONT_HERSHEY_SIMPLEX,
+                0.9, (255, 255, 255), 2, cv2.LINE_AA)
+    return img
+
+
 def generate_frames():
     global active_clients
 
@@ -1377,13 +1388,14 @@ def generate_frames():
     print(f"[Stream] Client connected. Active: {active_clients}")
 
     last_yielded = -1
-    last_active_at = time.time()
+    last_sent_at = 0.0
 
     try:
         while True:
             now = time.time()
             frame = None
             fid = last_yielded
+            keepalive = False
 
             with frame_lock:
                 if latest_frame is not None and frame_id != last_yielded:
@@ -1391,15 +1403,24 @@ def generate_frames():
                     frame = latest_frame.copy()
 
             if frame is None:
-                if (now - last_active_at) >= CLIENT_IDLE_TIMEOUT:
-                    print(
-                        f"[Stream] Client inactive for {CLIENT_IDLE_TIMEOUT:.0f}s. Ending stream."
-                    )
-                    break
-                time.sleep(0.02)
-                continue
+                # No new camera frame. Never end the stream here: re-send the last
+                # frame every STREAM_KEEPALIVE_SECONDS. Writing it also makes Flask
+                # notice when the app has disconnected (the write fails -> finally).
+                if (now - last_sent_at) < STREAM_KEEPALIVE_SECONDS:
+                    time.sleep(0.02)
+                    continue
+                with frame_lock:
+                    frame = latest_frame.copy() if latest_frame is not None else None
+                if frame is None:
+                    frame = make_waiting_frame()
+                keepalive = True
 
             draw_tracks_and_summary(frame)
+            if keepalive and not is_camera_online():
+                cv2.putText(frame, "Camera offline - waiting for frames...", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+                cv2.putText(frame, "Camera offline - waiting for frames...", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2, cv2.LINE_AA)
             ok, buffer = cv2.imencode(
                 ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
             )
@@ -1407,8 +1428,9 @@ def generate_frames():
                 time.sleep(0.02)
                 continue
 
-            last_yielded = fid
-            last_active_at = time.time()
+            if not keepalive:
+                last_yielded = fid
+            last_sent_at = time.time()
 
             yield (
                 b"--frame\r\n"
