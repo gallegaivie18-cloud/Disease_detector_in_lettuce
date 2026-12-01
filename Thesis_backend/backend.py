@@ -101,8 +101,7 @@ CLIENT_IDLE_TIMEOUT = 12.0  # seconds without yielding a frame before ending cli
 SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 
 # ---------- Supabase ----------
-# The key is read ONLY from the environment (no hardcoded default).
-# Set SUPABASE_URL and SUPABASE_KEY in your Railway variables.
+# Railway variables SUPABASE_URL / SUPABASE_KEY override the defaults below.
 SUPABASE_URL = os.environ.get(
     "SUPABASE_URL", "https://isslbortjspiazoslkdu.supabase.co"
 )
@@ -595,12 +594,22 @@ def compute_iou(a, b):
     return inter / float(areaA + areaB - inter + 1e-6)
 
 
+def containment(a, b):
+    """How much of the SMALLER box lies inside the other box (0..1).
+    Unlike IoU, a small box fully inside a big box scores ~1.0."""
+    xA = max(a[0], b[0]); yA = max(a[1], b[1])
+    xB = min(a[2], b[2]); yB = min(a[3], b[3])
+    inter = max(0, xB - xA) * max(0, yB - yA)
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / (smaller + 1e-6)
+
+
 # Every class except "healthy" is a disease (includes your own custom diseases).
 DISEASE_CLASSES = VALID_CLASSES - {"healthy"}
 
 
 def resolve_healthy_vs_disease(dets):
-    """For two boxes on the same plant (IoU >= 0.5) where one says healthy and the
+    """For two boxes on the same plant (containment >= 0.6) where one says healthy and the
     other says a disease: keep the disease only if it is clearly more confident."""
     out = []
     for d in dets:
@@ -608,7 +617,7 @@ def resolve_healthy_vs_disease(dets):
         d_dis = d["name"] in DISEASE_CLASSES
         d_healthy = d["name"] == "healthy"
         for o in dets:
-            if o is d or compute_iou(d["box"], o["box"]) < 0.5:
+            if o is d or containment(d["box"], o["box"]) < 0.6:
                 continue
             o_dis = o["name"] in DISEASE_CLASSES
             o_healthy = o["name"] == "healthy"
