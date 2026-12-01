@@ -1,8 +1,6 @@
-
-import atexit
-import signal
 import cv2
 import time
+import re
 import threading
 import os
 import json
@@ -19,30 +17,18 @@ from supabase import create_client, Client
 # ======================================================================
 app = Flask(__name__)
 model = YOLO("best.pt")
-print(f"This model can detect: {model.names}")
+print(f"[Model] This model can detect: {model.names}")
 
 ESP32_CAM_URL = os.environ.get("ESP32_CAM_URL", "http://192.168.1.119:81/stream")
-ENABLE_LAN_READER = os.environ.get("ENABLE_LAN_READER", "0") == "1"
 
-# Optional shared secret so random internet traffic cannot spoof ESP32 frames.
-# Set CAM_PUSH_TOKEN in both ESP32 code and Railway env vars if desired.
-CAM_PUSH_TOKEN = os.environ.get("CAM_PUSH_TOKEN", "")
-CAM_ONLINE_TIMEOUT = 10.0  # seconds without a pushed frame before marking camera offline
-CLIENT_IDLE_TIMEOUT = 12.0  # seconds without yielding a frame before ending client
-
-# ---------- Supabase ----------
-SUPABASE_URL = os.environ.get(
-    "SUPABASE_URL", "https://jodqigqgnxiakhcdnzlw.supabase.co"
-)
-SUPABASE_KEY = os.environ.get(
-    "SUPABASE_KEY", "sb_publishable_aBUBA9pGcHeCqoY7roQOeQ_x75IS62V"
-)
+# ---------- Supabase (key comes from environment only) ----------
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://isslbortjspiazoslkdu.supabase.co")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
 
 TABLE_LIVE = "live_sessions"
 TABLE_SCAN = "scheduled_scans"
-SNAPSHOT_BUCKET = "session_snapshots"
 
 supabase: Client = None
 if SUPABASE_KEY:
@@ -52,21 +38,29 @@ if SUPABASE_KEY:
     except Exception as e:
         print(f"[Supabase] Init failed: {e}")
 
-# ---------- Tuning & Automated Lettuce-Exclusive Filtering ----------
+# ---------- Tuning ----------
+# Lowered because ESP32-CAM images are small/blurry compared to training photos.
+# You can override any of these with environment variables (no code edit needed).
+CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", 0.20))
 INFER_INTERVAL = 0.15
-INFER_IMGSZ = 640
+INFER_IMGSZ = int(os.environ.get("INFER_IMGSZ", 640))
 JPEG_QUALITY = 80
 MEMORY_TIME = 15.0
 CHUNK_SIZE = 8192
 IOU_MATCH_THRESHOLD = 0.15
-MIN_FRAMES_TO_CONFIRM = 1
-CONF_THRESHOLD = 0.25
+MIN_FRAMES_TO_CONFIRM = int(os.environ.get("MIN_FRAMES_TO_CONFIRM", 2))
 
-SESSION_FLUSH_INTERVAL = 60  # seconds (optional periodic flush if enabled)
-ENABLE_PERIODIC_FLUSH = os.environ.get("ENABLE_PERIODIC_FLUSH", "0") == "1"
+SESSION_FLUSH_INTERVAL = 60  # seconds
 MIN_CONFIRMED_TO_SAVE = 1
 
-# ---------- Colors & Strict Whitelist ----------
+# Lettuce (foliage color) filter. Set USE_LETTUCE_FILTER=0 to disable for testing.
+USE_LETTUCE_FILTER = os.environ.get("USE_LETTUCE_FILTER", "1") == "1"
+MIN_FOLIAGE_RATIO = float(os.environ.get("MIN_FOLIAGE_RATIO", 0.03))
+
+# Prints every raw detection and why it was kept/dropped. Set DEBUG_DETECT=0 to silence.
+DEBUG_DETECT = os.environ.get("DEBUG_DETECT", "1") == "1"
+
+# ---------- Colors & class-name handling ----------
 COLOR_MAP = {
     "healthy": (0, 255, 0),
     "downy mildew": (0, 165, 255),
@@ -74,23 +68,53 @@ COLOR_MAP = {
     "bacterial leaf spot": (0, 0, 255),
 }
 DEFAULT_COLOR = (200, 200, 200)
+VALID_CLASSES = set(COLOR_MAP.keys())
 
-VALID_CLASSES = {name.lower() for name in COLOR_MAP.keys()}
+# Maps other spellings your model might use onto the 4 canonical names.
+CLASS_ALIASES = {
+    "healthy lettuce": "healthy",
+    "lettuce healthy": "healthy",
+    "bacterial spot": "bacterial leaf spot",
+    "bacterial leafspot": "bacterial leaf spot",
+    "bacterial": "bacterial leaf spot",
+    "downy": "downy mildew",
+    "powdery": "powdery mildew",
+}
+
+
+def normalize_name(raw) -> str:
+    """'Downy_Mildew', 'downy-mildew', ' Downy  Mildew ' -> 'downy mildew'."""
+    n = re.sub(r"[\s_\-]+", " ", str(raw).strip().lower())
+    return CLASS_ALIASES.get(n, n)
+
+
+def class_name_of(cls_id: int) -> str:
+    return normalize_name(model.names.get(cls_id, ""))
 
 
 def get_class_color(class_name: str):
-    return COLOR_MAP.get(class_name.strip().lower(), DEFAULT_COLOR)
+    return COLOR_MAP.get(class_name, DEFAULT_COLOR)
+
+
+# Warn at startup if the model's classes don't map to the whitelist.
+_mapped = {i: class_name_of(i) for i in model.names}
+print(f"[Model] Normalized class names: {_mapped}")
+_unmapped = [f"{i}:{model.names[i]}" for i, n in _mapped.items() if n not in VALID_CLASSES]
+if _unmapped:
+    print(f"[Model] WARNING: these classes are NOT in the whitelist and will be ignored: {_unmapped}")
+    print(f"[Model] Edit COLOR_MAP / CLASS_ALIASES to match them.")
 
 
 def is_exclusive_lettuce(frame, box, conf) -> bool:
     """
-    Lettuce-Exclusive Validation Filter:
-    1. Enforces a confidence floor (0.25) to allow valid healthy & infected detections.
-    2. Uses a broader HSV color space mask to verify plant foliage and
-       accommodate dark greens, yellow-greens, bright highlights, and lesions.
+    Lettuce validation filter:
+    1. Confidence floor (CONF_THRESHOLD).
+    2. HSV foliage check: at least MIN_FOLIAGE_RATIO of the box must look like plant tissue.
     """
     if conf < CONF_THRESHOLD:
         return False
+    if not USE_LETTUCE_FILTER:
+        return True
 
     try:
         x1, y1, x2, y2 = box
@@ -102,8 +126,7 @@ def is_exclusive_lettuce(frame, box, conf) -> bool:
 
         box_width = x2 - x1
         box_height = y2 - y1
-
-        if box_width <= 8 or box_height <= 8:
+        if box_width <= 10 or box_height <= 10:
             return False
 
         crop = frame[y1:y2, x1:x2]
@@ -113,18 +136,33 @@ def is_exclusive_lettuce(frame, box, conf) -> bool:
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
         lower_foliage = np.array([5, 10, 10])
         upper_foliage = np.array([105, 255, 255])
-
         mask = cv2.inRange(hsv, lower_foliage, upper_foliage)
-        foliage_pixel_count = cv2.countNonZero(mask)
-        total_pixels = box_width * box_height
-
-        foliage_ratio = foliage_pixel_count / float(total_pixels)
-        if foliage_ratio < 0.01:
-            return False
-
-        return True
+        foliage_ratio = cv2.countNonZero(mask) / float(box_width * box_height)
+        return foliage_ratio >= MIN_FOLIAGE_RATIO
     except Exception:
         return True
+
+
+# ---------- Stage 1: "is there lettuce in this image?" ----------
+# Tolerant color-blob test (works on blurry/low-res ESP32-CAM frames).
+# The image passes if the model found any lettuce class OR a big enough green leafy area exists.
+LETTUCE_GATE_MIN_RATIO = float(os.environ.get("LETTUCE_GATE_MIN_RATIO", 0.02))
+
+
+def lettuce_gate(frame):
+    """Returns (passed, info). Looks for the largest green/yellow-green blob."""
+    try:
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        # OpenCV hue 25-95 = yellow-green to green; ignore washed-out / very dark pixels
+        mask = cv2.inRange(hsv, np.array([25, 40, 30]), np.array([95, 255, 255]))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        frame_area = float(frame.shape[0] * frame.shape[1])
+        largest = max((cv2.contourArea(c) for c in contours), default=0.0)
+        ratio = largest / frame_area
+        return ratio >= LETTUCE_GATE_MIN_RATIO, {"largest_green_blob_ratio": round(ratio, 4)}
+    except Exception as e:
+        return True, {"error": str(e)}  # never block on a filter crash
 
 
 def health_label_for(diseased: int) -> str:
@@ -141,11 +179,8 @@ def health_label_for(diseased: int) -> str:
 # Shared state
 # ======================================================================
 latest_frame = None
-last_annotated_frame = None
 frame_lock = threading.Lock()
 frame_id = 0
-last_frame_push_time = 0.0
-pushed_frames_count = 0
 
 model_lock = threading.Lock()
 
@@ -174,12 +209,10 @@ def _save_notif_counter():
         pass
 
 
-def is_camera_online() -> bool:
-    with frame_lock:
-        if latest_frame is None or last_frame_push_time == 0.0:
-            return False
-        return (time.time() - last_frame_push_time) <= CAM_ONLINE_TIMEOUT
-
+# Latest debug info (visible at /api/debug)
+debug_lock = threading.Lock()
+debug_info = {"time": None, "frame_shape": None, "raw_count": 0,
+              "kept_count": 0, "detections": []}
 
 # ======================================================================
 # Session state
@@ -188,7 +221,6 @@ session_lock = threading.Lock()
 session_active = False
 session_saved = False
 session_start_time = None
-_shutting_down = False
 
 
 # ======================================================================
@@ -219,16 +251,12 @@ class Track:
         return sum(v["count"] for v in self.cls_votes.values())
 
     def best_class(self):
-        return max(
-            self.cls_votes.items(),
-            key=lambda kv: (kv[1]["count"], kv[1]["conf_sum"]),
-        )[0]
+        return max(self.cls_votes.items(),
+                   key=lambda kv: (kv[1]["count"], kv[1]["conf_sum"]))[0]
 
     def best_confidence(self):
-        _, stats = max(
-            self.cls_votes.items(),
-            key=lambda kv: (kv[1]["count"], kv[1]["conf_sum"]),
-        )
+        _, stats = max(self.cls_votes.items(),
+                       key=lambda kv: (kv[1]["count"], kv[1]["conf_sum"]))
         return stats["conf_sum"] / stats["count"]
 
     def confirmed(self):
@@ -269,11 +297,78 @@ def tracker_update(detections, now):
                 tracks[best_idx].update(det["cls_id"], det["conf"], det["box"], now)
                 used[best_idx] = True
             else:
-                tracks.append(
-                    Track(next_track_id, det["cls_id"], det["conf"], det["box"], now)
-                )
+                tracks.append(Track(next_track_id, det["cls_id"],
+                                    det["conf"], det["box"], now))
                 used.append(True)
                 next_track_id += 1
+
+
+# ======================================================================
+# Detection (shared by live inference and /upload)
+# ======================================================================
+def extract_box(det):
+    try:
+        if hasattr(det, 'xyxyxyxy') and det.xyxyxyxy is not None:
+            pts = det.xyxyxyxy[0].cpu().numpy()
+            return (int(np.min(pts[:, 0])), int(np.min(pts[:, 1])),
+                    int(np.max(pts[:, 0])), int(np.max(pts[:, 1])))
+        if hasattr(det, 'xyxy') and det.xyxy is not None:
+            x1, y1, x2, y2 = map(int, det.xyxy[0])
+            return (x1, y1, x2, y2)
+    except Exception:
+        pass
+    return None
+
+
+def detect(frame):
+    """
+    Run the model on a frame and return (clean_detections, debug_rows).
+    Every raw detection gets a debug row saying whether it was kept and why not.
+    """
+    with model_lock:
+        results = model.predict(source=frame, conf=CONF_THRESHOLD,
+                                imgsz=INFER_IMGSZ, verbose=False)
+    r0 = results[0]
+
+    if r0.boxes is not None and len(r0.boxes) > 0:
+        dets = list(r0.boxes)
+    elif hasattr(r0, "obb") and r0.obb is not None and len(r0.obb) > 0:
+        dets = list(r0.obb)
+    else:
+        dets = []
+
+    clean, rows = [], []
+    for det in dets:
+        cls_id = int(det.cls[0])
+        raw_name = model.names.get(cls_id, "?")
+        name = normalize_name(raw_name)
+        conf = float(det.conf[0]) if det.conf is not None else 0.0
+        box = extract_box(det)
+
+        reason = "kept"
+        if name not in VALID_CLASSES:
+            reason = "class not in whitelist"
+        elif box is None:
+            reason = "no box"
+        elif not is_exclusive_lettuce(frame, box, conf):
+            reason = "failed lettuce filter (conf or foliage color)"
+
+        rows.append({"raw_name": raw_name, "name": name,
+                     "conf": round(conf, 3), "box": box, "result": reason})
+
+        if reason == "kept":
+            clean.append({"cls_id": cls_id, "conf": conf, "box": box})
+
+    return clean, rows
+
+
+def _store_debug(frame, rows, kept):
+    with debug_lock:
+        debug_info["time"] = datetime.now().isoformat(timespec="seconds")
+        debug_info["frame_shape"] = list(frame.shape)
+        debug_info["raw_count"] = len(rows)
+        debug_info["kept_count"] = kept
+        debug_info["detections"] = rows
 
 
 # ======================================================================
@@ -282,20 +377,18 @@ def tracker_update(detections, now):
 def _build_session_row():
     with tracks_lock:
         snapshot = list(tracks)
-        raw_track_count = len(snapshot)
 
     confirmed = []
     for tr in snapshot:
         if not tr.confirmed():
             continue
-        cls_id = tr.best_class()
-        class_name = model.names.get(cls_id, f"class_{cls_id}").strip().lower()
+        class_name = class_name_of(tr.best_class())
         if class_name not in VALID_CLASSES:
             continue
         confirmed.append((tr, class_name))
 
     if len(confirmed) < MIN_CONFIRMED_TO_SAVE:
-        return None, len(confirmed), raw_track_count
+        return None, 0
 
     counts = {}
     confs = []
@@ -309,9 +402,7 @@ def _build_session_row():
     bacterial = counts.get("bacterial leaf spot", 0)
     diseased = powdery + downy + bacterial
 
-    with session_lock:
-        start_ts = session_start_time
-    duration = int(time.time() - start_ts) if start_ts else 0
+    duration = int(time.time() - session_start_time) if session_start_time else 0
 
     row = {
         "overall_health": health_label_for(diseased),
@@ -324,120 +415,74 @@ def _build_session_row():
         "total_unique_plants": healthy + diseased,
         "session_duration_seconds": duration,
     }
-    return row, len(confirmed), raw_track_count
+    return row, len(confirmed)
 
 
-def _capture_annotated_snapshot():
-    """Returns a copy of the latest frame with bounding boxes & summary drawn."""
-    snapshot_frame = None
-    with frame_lock:
-        if latest_frame is not None:
-            snapshot_frame = latest_frame.copy()
-        elif last_annotated_frame is not None:
-            return last_annotated_frame.copy()
-
-    if snapshot_frame is None:
-        return None
-
-    draw_tracks_and_summary(snapshot_frame)
-    with frame_lock:
-        globals()["last_annotated_frame"] = snapshot_frame.copy()
-    return snapshot_frame
-
-
-def save_session_to_supabase(force: bool = False):
+def save_session_to_supabase():
     if supabase is None:
         print("[Supabase] Not configured, cannot save session.")
         return False
 
-    row, n_confirmed, raw_count = _build_session_row()
-    if row is None and not force:
-        print(
-            f"[Session] Skipping save: {n_confirmed} confirmed out of {raw_count} raw tracks."
-        )
+    row, n_confirmed = _build_session_row()
+    if row is None:
+        print(f"[Session] Only {n_confirmed} confirmed plant(s) - skipping save.")
         return False
 
-    if row is None and force:
-        with session_lock:
-            start_ts = session_start_time
-        duration = int(time.time() - start_ts) if start_ts else 0
-        row = {
-            "overall_health": health_label_for(0),
-            "overall_confidence": 0.0,
-            "healthy_count": 0,
-            "powdery_mildew_count": 0,
-            "downy_mildew_count": 0,
-            "bacterial_leaf_spot_count": 0,
-            "total_diseases_detected": 0,
-            "total_unique_plants": 0,
-            "session_duration_seconds": duration,
-        }
+    snapshot_frame = None
+    with frame_lock:
+        if latest_frame is not None:
+            snapshot_frame = latest_frame.copy()
 
-    snapshot_frame = _capture_annotated_snapshot()
     image_url = None
-
     if snapshot_frame is not None:
         try:
+            draw_tracks_and_summary(snapshot_frame)
+
             success, encoded_img = cv2.imencode(
-                ".jpg", snapshot_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
-            )
+                '.jpg', snapshot_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
             if success:
                 file_bytes = encoded_img.tobytes()
                 file_name = f"session_{int(time.time())}.jpg"
 
-                supabase.storage.from_(SNAPSHOT_BUCKET).upload(
+                supabase.storage.from_("session_snapshots").upload(
                     path=file_name,
                     file=file_bytes,
-                    file_options={"content-type": "image/jpeg"},
+                    file_options={"content-type": "image/jpeg"}
                 )
-                image_url = supabase.storage.from_(SNAPSHOT_BUCKET).get_public_url(
-                    file_name
-                )
-                print(f"[Supabase] Snapshot with bounding boxes uploaded: {image_url}")
+                image_url = supabase.storage.from_("session_snapshots").get_public_url(file_name)
+                print(f"[Supabase] Snapshot uploaded: {image_url}")
         except Exception as e:
-            print(f"[Supabase] Image upload failed: {type(e).__name__}: {e}")
-    else:
-        print("[Supabase] No frame available for bounding box snapshot.")
+            print(f"[Supabase] Image upload failed: {e}")
 
     row["image_url"] = image_url
 
     try:
         supabase.table(TABLE_LIVE).insert(row).execute()
-        print(
-            f"[Session] Saved to {TABLE_LIVE}: status={row['overall_health']} "
-            f"healthy={row['healthy_count']} diseases={row['total_diseases_detected']} "
-            f"image_url={bool(image_url)}"
-        )
+        print(f"[Session] Saved to {TABLE_LIVE}.")
         return True
     except Exception as e:
         print(f"[Supabase] Session insert failed: {type(e).__name__}: {e}")
         return False
 
 
-def _reset_session_tracks_locked():
-    global tracks, next_track_id, session_start_time
-    with tracks_lock:
-        tracks = []
-        next_track_id = 1
-    session_start_time = None
-
-
 # ======================================================================
-# Session lifecycle & exit handlers
+# Session lifecycle
 # ======================================================================
 def on_client_connected():
-    global session_active, session_saved, session_start_time
+    global session_active, session_saved, tracks, next_track_id, session_start_time
     with session_lock:
         if not session_active:
             session_active = True
             session_saved = False
             session_start_time = time.time()
-            _reset_session_tracks_locked()
+            with tracks_lock:
+                tracks = []
+                next_track_id = 1
             print("[Session] Started. Tracker cleared.")
 
 
 def on_client_disconnected(last_client: bool):
-    global session_active, session_saved
+    global session_active, session_saved, tracks, next_track_id, session_start_time
     if not last_client:
         return
 
@@ -447,67 +492,37 @@ def on_client_disconnected(last_client: bool):
         session_saved = True
         session_active = False
 
-    print("[Session] Stream ended. Saving session with bounding boxes to Supabase...")
-    save_session_to_supabase(force=False)
-    with session_lock:
-        _reset_session_tracks_locked()
+    print("[Session] Stream ended. Saving session to Supabase...")
+    save_session_to_supabase()
+
+    with tracks_lock:
+        tracks = []
+        next_track_id = 1
+    session_start_time = None
     print("[Session] Tracker reset. Ready for next session.")
 
 
-def flush_active_session_on_exit(reason: str = "exit"):
-    """Ensures any active or unsaved tracked detections are saved when app exits."""
-    global session_active, session_saved, _shutting_down
-    with session_lock:
-        if _shutting_down and session_saved:
-            return
-        _shutting_down = True
-        with tracks_lock:
-            has_tracks = len(tracks) > 0
-        if not session_active and not has_tracks:
-            return
-        session_active = False
-        session_saved = True
-
-    print(f"[Session] Application {reason} detected. Saving session to Supabase...")
-    save_session_to_supabase(force=False)
-    with session_lock:
-        _reset_session_tracks_locked()
-
-
-def _handle_signal(signum, _frame):
-    flush_active_session_on_exit(reason=f"signal {signum}")
-    raise SystemExit(0)
-
-
-atexit.register(flush_active_session_on_exit, "atexit")
-for _sig in (signal.SIGTERM, signal.SIGINT):
-    try:
-        signal.signal(_sig, _handle_signal)
-    except Exception:
-        pass
-
-
 def session_flush_thread():
-    global session_start_time
+    global session_start_time, next_track_id
     while True:
         time.sleep(SESSION_FLUSH_INTERVAL)
-        if not ENABLE_PERIODIC_FLUSH:
-            continue
         with session_lock:
             if not session_active:
                 continue
-            saved = save_session_to_supabase(force=False)
+            saved = save_session_to_supabase()
             if saved:
-                _reset_session_tracks_locked()
+                with tracks_lock:
+                    tracks.clear()
+                    next_track_id = 1
                 session_start_time = time.time()
-                print("[Session] Periodic flush complete. Window restarted.")
+                print("[Session] Flush complete. Window restarted.")
 
 
 # ======================================================================
-# Reader thread (Optional LAN stream reader; use /push_frame over internet)
+# Reader thread
 # ======================================================================
 def reader_thread():
-    global latest_frame, frame_id, last_frame_push_time
+    global latest_frame, frame_id
     session = requests.Session()
     backoff = 1
 
@@ -541,7 +556,7 @@ def reader_thread():
                         if a > 0:
                             del buf[:a]
                         break
-                    last_jpg = bytes(buf[a : b + 2])
+                    last_jpg = bytes(buf[a: b + 2])
                     del buf[: b + 2]
 
                 if len(buf) > 4_000_000:
@@ -555,7 +570,6 @@ def reader_thread():
                         with frame_lock:
                             latest_frame = frame
                             frame_id += 1
-                            last_frame_push_time = time.time()
 
         except Exception as e:
             print(f"[Reader] Connection dropped: {e}. Reconnecting in {backoff}s...")
@@ -566,27 +580,10 @@ def reader_thread():
 # ======================================================================
 # Inference thread
 # ======================================================================
-def extract_box(det):
-    try:
-        if hasattr(det, "xyxyxyxy") and det.xyxyxyxy is not None:
-            pts = det.xyxyxyxy[0].cpu().numpy()
-            return (
-                int(np.min(pts[:, 0])),
-                int(np.min(pts[:, 1])),
-                int(np.max(pts[:, 0])),
-                int(np.max(pts[:, 1])),
-            )
-        if hasattr(det, "xyxy") and det.xyxy is not None:
-            x1, y1, x2, y2 = map(int, det.xyxy[0])
-            return (x1, y1, x2, y2)
-    except Exception:
-        pass
-    return None
-
-
 def inference_thread():
     last_infer = 0.0
     last_seen_frame = -1
+    last_debug_print = 0.0
     while True:
         now = time.time()
         if now - last_infer < INFER_INTERVAL:
@@ -608,49 +605,17 @@ def inference_thread():
         last_infer = now
 
         try:
-            with model_lock:
-                results = model.predict(
-                    source=frame, conf=CONF_THRESHOLD, imgsz=INFER_IMGSZ, verbose=False
-                )
-            r0 = results[0]
-
-            if r0.boxes is not None and len(r0.boxes) > 0:
-                dets = list(r0.boxes)
-            elif hasattr(r0, "obb") and r0.obb is not None and len(r0.obb) > 0:
-                dets = list(r0.obb)
-            else:
-                dets = []
-
-            clean = []
-            for det in dets:
-                cls_id = int(det.cls[0])
-                cls_name = model.names.get(cls_id, "").strip().lower()
-
-                if cls_name not in VALID_CLASSES:
-                    continue
-
-                box = extract_box(det)
-                if box is None:
-                    continue
-
-                conf = float(det.conf[0]) if det.conf is not None else 0.0
-
-                if not is_exclusive_lettuce(frame, box, conf):
-                    continue
-
-                clean.append({
-                    "cls_id": cls_id,
-                    "conf": conf,
-                    "box": box,
-                })
-
+            clean, rows = detect(frame)
             tracker_update(clean, now)
+            _store_debug(frame, rows, len(clean))
 
-            if clean:
-                annotated = frame.copy()
-                draw_tracks_and_summary(annotated)
-                with frame_lock:
-                    globals()["last_annotated_frame"] = annotated
+            # Print at most once per second so the console stays readable.
+            if DEBUG_DETECT and now - last_debug_print >= 1.0:
+                last_debug_print = now
+                print(f"[DEBUG] frame={frame.shape} raw={len(rows)} kept={len(clean)}")
+                for r in rows:
+                    print(f"[DEBUG]   '{r['raw_name']}' -> '{r['name']}' "
+                          f"conf={r['conf']} => {r['result']}")
 
         except Exception as e:
             print(f"[Infer] {type(e).__name__}: {e}")
@@ -664,70 +629,49 @@ def draw_tracks_and_summary(frame):
     with tracks_lock:
         snapshot = list(tracks)
 
-    # 1. Draw bounding boxes
+    # 1. Bounding boxes (tracks were already validated when they were created)
     for tr in snapshot:
         age = now - tr.last_seen
         if age > MEMORY_TIME:
             continue
         cls_id = tr.best_class()
-        name = model.names.get(cls_id, "").strip().lower()
-
+        name = class_name_of(cls_id)
         if name not in VALID_CLASSES:
-            continue
-
-        if not is_exclusive_lettuce(frame, tr.box, tr.best_confidence()):
             continue
 
         x1, y1, x2, y2 = tr.box
         color = get_class_color(name)
-        display_name = model.names.get(cls_id, str(cls_id))
+        display_name = name.title()
         if age < 0.5:
             label = f"#{tr.track_id} {display_name} {tr.last_conf:.2f}"
         else:
-            label = f"#{tr.track_id} {display_name} "
+            label = f"#{tr.track_id} {display_name}"
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
-        cv2.putText(
-            frame,
-            label,
-            (x1, max(20, y1 - 10)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            color,
-            2,
-        )
+        cv2.putText(frame, label, (x1, max(20, y1 - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
-    # 2. Compute counts for the summary banner
+    # 2. Counts for the summary banner
     counts = {}
     for tr in snapshot:
         if not tr.confirmed():
             continue
-        name = model.names.get(tr.best_class(), "").strip().lower()
-        if name not in VALID_CLASSES:
+        if now - tr.last_seen > MEMORY_TIME:
             continue
-        if not is_exclusive_lettuce(frame, tr.box, tr.best_confidence()):
+        name = class_name_of(tr.best_class())
+        if name not in VALID_CLASSES:
             continue
         counts[name] = counts.get(name, 0) + 1
 
-    powdery = counts.get("powdery mildew", 0)
-    downy = counts.get("downy mildew", 0)
-    bacterial = counts.get("bacterial leaf spot", 0)
-    diseased_total = powdery + downy + bacterial
+    diseased_total = (counts.get("powdery mildew", 0)
+                      + counts.get("downy mildew", 0)
+                      + counts.get("bacterial leaf spot", 0))
 
-    # 3. Draw summary bar with total diseases only, positioned at Y=80
-    summary_text = f"total diseses : {diseased_total}"
-
-    cv2.putText(
-        frame, summary_text, (12, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4
-    )
-    cv2.putText(
-        frame,
-        summary_text,
-        (10, 80),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.6,
-        (255, 255, 255),
-        2,
-    )
+    # 3. Summary text
+    summary_text = f"Total diseases: {diseased_total}"
+    cv2.putText(frame, summary_text, (12, 82),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
+    cv2.putText(frame, summary_text, (10, 80),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
 
 # ======================================================================
@@ -742,58 +686,40 @@ def generate_frames():
 
     with clients_lock:
         active_clients += 1
-        is_first = active_clients == 1
+        is_first = (active_clients == 1)
     if is_first:
         on_client_connected()
     print(f"[Stream] Client connected. Active: {active_clients}")
 
     last_yielded = -1
-    last_active_at = time.time()
-
     try:
         while True:
-            now = time.time()
             frame = None
-            fid = last_yielded
-
             with frame_lock:
-                if latest_frame is not None and frame_id != last_yielded:
+                if latest_frame is not None:
                     fid = frame_id
-                    frame = latest_frame.copy()
+                    if fid != last_yielded:
+                        frame = latest_frame.copy()
+                        last_yielded = fid
 
             if frame is None:
-                if (now - last_active_at) >= CLIENT_IDLE_TIMEOUT:
-                    print(
-                        f"[Stream] Client inactive for {CLIENT_IDLE_TIMEOUT:.0f}s. Ending stream."
-                    )
-                    break
-                time.sleep(0.02)
+                time.sleep(0.005)
                 continue
 
             draw_tracks_and_summary(frame)
+
             ok, buffer = cv2.imencode(
-                ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
-            )
+                '.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
             if not ok:
-                time.sleep(0.02)
                 continue
 
-            last_yielded = fid
-            last_active_at = time.time()
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
 
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + buffer.tobytes() + b"\r\n"
-            )
-
-    except GeneratorExit:
-        print("[Stream] Client closed connection.")
-    except Exception as e:
-        print(f"[Stream] Client stream error ({type(e).__name__}): {e}")
     finally:
         with clients_lock:
-            active_clients = max(0, active_clients - 1)
-            was_last = active_clients == 0
+            active_clients -= 1
+            was_last = (active_clients == 0)
         print(f"[Stream] Client disconnected. Active: {active_clients}")
 
         if was_last:
@@ -801,45 +727,26 @@ def generate_frames():
 
 
 # ======================================================================
-# Scheduled-scan analysis (For Notifications / Periodic Scans)
+# Scheduled-scan analysis (Notifications / Periodic Scans)
 # ======================================================================
 def analyze_image(frame):
-    with model_lock:
-        results = model.predict(
-            source=frame, conf=CONF_THRESHOLD, imgsz=INFER_IMGSZ, verbose=False
-        )
-    r0 = results[0]
+    # Stage 1: is there lettuce?
+    clean, rows = detect(frame)
+    gate_ok, gate_info = lettuce_gate(frame)
+    lettuce_present = bool(clean) or gate_ok
+    _store_debug(frame, rows, len(clean))
 
-    if r0.boxes is not None and len(r0.boxes) > 0:
-        dets = list(r0.boxes)
-    elif hasattr(r0, "obb") and r0.obb is not None and len(r0.obb) > 0:
-        dets = list(r0.obb)
-    else:
-        dets = []
-
+    # Stage 2: disease / health classification (only meaningful if lettuce is present)
     counts, confs = {}, []
-    for det in dets:
-        cls_id = int(det.cls[0])
-        name = model.names.get(cls_id, "").strip().lower()
-        conf = float(det.conf[0]) if det.conf is not None else 0.0
-        print(f"[Analyze] Raw det: class={name} ({cls_id}) conf={conf:.3f}")
-
-        if name not in VALID_CLASSES:
-            continue
-
-        box = extract_box(det)
-        if box is None:
-            continue
-
-        if not is_exclusive_lettuce(frame, box, conf):
-            print(f"[Analyze] Filtered out by is_exclusive_lettuce: {name} conf={conf:.3f}")
-            continue
-
-        counts[name] = counts.get(name, 0) + 1
-        confs.append(conf)
+    if lettuce_present:
+        for d in clean:
+            name = class_name_of(d["cls_id"])
+            counts[name] = counts.get(name, 0) + 1
+            confs.append(d["conf"])
 
     avg_conf = sum(confs) / len(confs) if confs else 0.0
-    return counts, avg_conf
+    info = {"model_detections": len(clean), "color_gate_passed": gate_ok, **gate_info}
+    return counts, avg_conf, lettuce_present, info
 
 
 def save_scan_to_supabase(counts, avg_conf):
@@ -871,10 +778,8 @@ def save_scan_to_supabase(counts, avg_conf):
 
     try:
         supabase.table(TABLE_SCAN).insert(row).execute()
-        print(
-            f"[Scan] Saved to {TABLE_SCAN}: {row['overall_health']} | "
-            f"healthy={healthy} diseased={diseased}"
-        )
+        print(f"[Scan] Saved to {TABLE_SCAN}: {row['overall_health']} | "
+              f"healthy={healthy} diseased={diseased}")
     except Exception as e:
         print(f"[Supabase] Scan insert failed: {type(e).__name__}: {e}")
     return row
@@ -887,7 +792,7 @@ def push_notification(row):
     total = healthy + diseased
 
     if total == 0:
-        title, msg = "Lettuce scan", "No lettuce detected in the latest capture."
+        title, msg = "Lettuce scan", "Lettuce detected, but the model could not classify its health. Try a closer, sharper capture."
     elif diseased == 0:
         title = "All lettuce healthy"
         msg = f"{total} plant(s) scanned, all healthy."
@@ -900,10 +805,8 @@ def push_notification(row):
         if row["bacterial_leaf_spot_count"]:
             parts.append(f"{row['bacterial_leaf_spot_count']} bacterial leaf spot")
         title = f"{diseased} diseased lettuce detected"
-        msg = (
-            f"{healthy} healthy, {diseased} diseased ({', '.join(parts)}). "
-            f"Status: {row['overall_health']}"
-        )
+        msg = (f"{healthy} healthy, {diseased} diseased ({', '.join(parts)}). "
+               f"Status: {row['overall_health']}")
 
     with notif_lock:
         notif_counter += 1
@@ -941,63 +844,18 @@ HTML_PAGE = """
 """
 
 
-@app.route("/")
+@app.route('/')
 def index():
     return render_template_string(HTML_PAGE)
 
 
-@app.route("/push_frame", methods=["POST"])
-def push_frame():
-    """Receives live JPEG frames pushed over the internet by the ESP32-CAM."""
-    global latest_frame, frame_id, last_frame_push_time, pushed_frames_count
-
-    if CAM_PUSH_TOKEN:
-        token = request.headers.get("X-Cam-Token", "")
-        if token != CAM_PUSH_TOKEN:
-            return jsonify({"error": "unauthorized"}), 401
-
-    data = request.get_data()
-    if not data:
-        return jsonify({"error": "empty body"}), 400
-
-    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    if frame is None:
-        return jsonify({"error": "bad image"}), 400
-
-    with frame_lock:
-        latest_frame = frame
-        frame_id += 1
-        last_frame_push_time = time.time()
-        pushed_frames_count += 1
-        count = pushed_frames_count
-
-    if count % 50 == 1:
-        print(f"[Push] Received frame #{count} ({frame.shape[1]}x{frame.shape[0]})")
-
-    return jsonify({"ok": True, "frame_id": frame_id})
-
-
-@app.route("/cam_status")
-def cam_status():
-    with frame_lock:
-        last_push = last_frame_push_time
-        total_pushed = pushed_frames_count
-    age = round(time.time() - last_push, 2) if last_push > 0 else None
-    return jsonify({
-        "online": is_camera_online(),
-        "last_push_age_seconds": age,
-        "total_frames_pushed": total_pushed,
-    })
-
-
-@app.route("/video_feed")
+@app.route('/video_feed')
 def video_feed():
-    return Response(
-        generate_frames(), mimetype="multipart/x-mixed-replace; boundary=frame"
-    )
+    return Response(generate_frames(),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
 
 
-@app.route("/upload", methods=["POST"])
+@app.route('/upload', methods=['POST'])
 def upload():
     data = request.get_data()
     if not data:
@@ -1008,28 +866,56 @@ def upload():
         return jsonify({"error": "bad image"}), 400
 
     try:
-        counts, avg_conf = analyze_image(frame)
+        counts, avg_conf, lettuce_present, info = analyze_image(frame)
 
-        total_lettuce = sum(counts.values())
-        if total_lettuce == 0:
-            print(
-                "[Upload Error] Rejected: Non-lettuce or invalid image content detected."
-            )
+        # Stage 1 failed: no lettuce at all
+        if not lettuce_present:
+            print(f"[Upload] Rejected: no lettuce found. {info}")
             return jsonify({
-                "error": "Invalid image: No valid lettuce detected. This system is strictly exclusive for lettuce crops and lettuce diseases only."
+                "error": "No lettuce detected in this image. Point the camera at the lettuce.",
+                "details": info
             }), 400
 
+        # Stage 2: lettuce found -> disease results
         row = save_scan_to_supabase(counts, avg_conf)
         push_notification(row)
-        print(f"[Upload] Scan done: {counts} avg_conf={avg_conf:.3f}")
-        return jsonify({"ok": True, "result": row})
+        classified = sum(counts.values()) > 0
+        print(f"[Upload] Lettuce found. classified={classified} counts={counts} "
+              f"avg_conf={avg_conf:.3f} {info}")
+        return jsonify({
+            "ok": True,
+            "lettuce_detected": True,
+            "classified": classified,
+            "note": None if classified else
+                    "Lettuce found, but the model gave no confident disease/healthy result.",
+            "details": info,
+            "result": row,
+        })
     except Exception as e:
         print(f"[Upload] {type(e).__name__}: {e}")
         return jsonify({"error": str(e)}), 500
 
 
-@app.route("/api/notifications")
-@app.route("/notifications")
+@app.route('/api/debug')
+def debug_api():
+    """Shows the last raw detections and why each was kept or dropped."""
+    with debug_lock:
+        return jsonify({
+            **debug_info,
+            "settings": {
+                "conf_threshold": CONF_THRESHOLD,
+                "min_frames_to_confirm": MIN_FRAMES_TO_CONFIRM,
+                "use_lettuce_filter": USE_LETTUCE_FILTER,
+                "min_foliage_ratio": MIN_FOLIAGE_RATIO,
+                "imgsz": INFER_IMGSZ,
+            },
+            "model_names": {str(k): v for k, v in model.names.items()},
+            "normalized_names": {str(k): v for k, v in _mapped.items()},
+        })
+
+
+@app.route('/api/notifications')
+@app.route('/notifications')
 def notifications_api():
     try:
         since = int(request.args.get("since", -1))
@@ -1046,9 +932,10 @@ def notifications_api():
     return jsonify({"latest_id": latest, "items": items})
 
 
-@app.route("/api/counts")
-@app.route("/counts")
+@app.route('/api/counts')
+@app.route('/counts')
 def counts_api():
+    now = time.time()
     with tracks_lock:
         snapshot = list(tracks)
 
@@ -1056,28 +943,26 @@ def counts_api():
     for tr in snapshot:
         if not tr.confirmed():
             continue
-        name = model.names.get(tr.best_class(), "").strip().lower()
-
+        if now - tr.last_seen > MEMORY_TIME:
+            continue
+        name = class_name_of(tr.best_class())
         if name not in VALID_CLASSES:
             continue
-
         per_class[name] = per_class.get(name, 0) + 1
 
     total = sum(per_class.values())
     healthy = per_class.get("healthy", 0)
-    diseased = total - healthy
 
     return jsonify({
-        "camera_online": is_camera_online(),
         "per_class": per_class,
         "total_unique_plants": total,
         "healthy": healthy,
-        "diseased": diseased,
+        "diseased": total - healthy,
     })
 
 
-@app.route("/api/history")
-@app.route("/history")
+@app.route('/api/history')
+@app.route('/history')
 def history():
     if supabase is None:
         return jsonify({"error": "supabase not configured"})
@@ -1089,49 +974,28 @@ def history():
 
     try:
         limit = int(request.args.get("limit", 50))
-        res = (
-            supabase.table(table)
-            .select("*")
-            .order("created_at", desc=True)
-            .limit(limit)
-            .execute()
-        )
+        res = (supabase.table(table)
+               .select("*")
+               .order("created_at", desc=True)
+               .limit(limit)
+               .execute())
         return jsonify({"source": source, "records": res.data or []})
     except Exception as e:
         return jsonify({"error": str(e)})
 
 
-@app.route("/session/force_save", methods=["POST"])
+@app.route('/session/force_save', methods=['POST'])
 def force_save_session():
-    force = request.args.get("force", "0") == "1"
-    ok = save_session_to_supabase(force=force)
+    ok = save_session_to_supabase()
     return jsonify({"saved": ok})
 
-
-# Start background threads once when module loads
-_bg_threads_started = False
-_bg_threads_lock = threading.Lock()
-
-
-def ensure_background_threads():
-    global _bg_threads_started
-    with _bg_threads_lock:
-        if not _bg_threads_started:
-            threading.Thread(target=inference_thread, daemon=True).start()
-            threading.Thread(target=session_flush_thread, daemon=True).start()
-            _bg_threads_started = True
-
-
-ensure_background_threads()
 
 # ======================================================================
 # Main
 # ======================================================================
-if __name__ == "__main__":
-    ensure_background_threads()
-    if ENABLE_LAN_READER:
-        threading.Thread(target=reader_thread, daemon=True).start()
-    port = int(os.environ.get("PORT", 5000))
-    print(f"[Main] Background threads started. Serving on http://0.0.0.0:{port}")
-    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
-Displaying final backend uploaded to my raiway freeee.txt.
+if __name__ == '__main__':
+    threading.Thread(target=reader_thread, daemon=True).start()
+    threading.Thread(target=inference_thread, daemon=True).start()
+    # threading.Thread(target=session_flush_thread, daemon=True).start()
+    print("[Main] Threads started. Serving on http://0.0.0.0:5000")
+    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
