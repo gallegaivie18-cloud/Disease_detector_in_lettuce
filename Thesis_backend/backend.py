@@ -6,6 +6,8 @@ import time
 import threading
 import os
 import json
+import hashlib
+import shutil
 import numpy as np
 import requests
 from collections import deque
@@ -21,28 +23,44 @@ from supabase import create_client, Client
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # reject uploads > 10 MB
 
-# ---------- Model (downloaded from Google Drive) ----------
-# 1) In Google Drive: right-click best.pt -> Share -> "Anyone with the link".
-# 2) Paste the share link below (or set MODEL_URL as an environment variable
-#    on Railway, which is the better option).
-MODEL_PATH = os.environ.get("MODEL_PATH", "best.pt")
+# ---------- Model (downloaded from a Google Drive FOLDER) ----------
+# 1) In Google Drive: right-click the folder that contains best.pt
+#    -> Share -> "Anyone with the link".
+# 2) Set MODEL_FOLDER_URL on Railway (or paste the folder link below).
+#    It looks like: https://drive.google.com/drive/folders/XXXXXXXXXXXX
+# If MODEL_FOLDER_URL is not set, the old single-file MODEL_URL is used instead.
+MODEL_DIR = os.environ.get("MODEL_DIR", "models")          # local folder on the server
+MODEL_NAME = os.environ.get("MODEL_NAME", "best.pt")
+MODEL_PATH = os.path.join(MODEL_DIR, MODEL_NAME)
+MODEL_FOLDER_URL = os.environ.get(
+ "MODEL_FOLDER_URL", "https://drive.google.com/drive/folders/1EXovnbKXD-91_cK-oRhX3ozvuxzDHrn_?usp=drive_link").strip()
 MODEL_URL = os.environ.get(
-    "MODEL_URL", "https://drive.google.com/file/d/158FSrwhR9T5IKyPUtzs2B5hqNe63oJWL/view?usp=sharing"
+    "MODEL_URL", "https://drive.google.com/file/d/1UdOJwjaNQ62hagbMkpn-SK6OqOGOcwaN/view?usp=sharing"
 ).strip()
 FORCE_REDOWNLOAD = os.environ.get("FORCE_REDOWNLOAD", "0") == "1"
 
 
+def _looks_like_model(path):
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        head = f.read(512).lstrip().lower()
+    return size > 100_000 and not head.startswith((b"<!doctype", b"<html"))
+
+
 def ensure_model_file():
-    """Downloads best.pt from Google Drive if it isn't on disk yet.
-    Downloads to a .part file first, so a failed download never leaves a
-    broken best.pt behind."""
-    have_file = os.path.exists(MODEL_PATH) and os.path.getsize(MODEL_PATH) > 100_000
-    if have_file and not FORCE_REDOWNLOAD:
+    """Downloads the Drive folder, finds MODEL_NAME inside it (any subfolder),
+    and moves it to MODEL_DIR/MODEL_NAME. Falls back to the single-file
+    MODEL_URL if no folder link is set."""
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+    if os.path.exists(MODEL_PATH) and _looks_like_model(MODEL_PATH) and not FORCE_REDOWNLOAD:
         print(f"[Model] Using existing file: {MODEL_PATH}")
         return
 
-    if not MODEL_URL or MODEL_URL.startswith("PASTE_YOUR"):
-        print("[Model] No MODEL_URL set and no local model file found.")
+    have_folder = bool(MODEL_FOLDER_URL) and "PASTE_YOUR" not in MODEL_FOLDER_URL
+    have_file_url = bool(MODEL_URL) and not MODEL_URL.startswith("PASTE_YOUR")
+    if not have_folder and not have_file_url:
+        print("[Model] No MODEL_FOLDER_URL / MODEL_URL set and no local model file found.")
         return
 
     try:
@@ -50,30 +68,60 @@ def ensure_model_file():
     except ImportError:
         raise RuntimeError("gdown is not installed. Add 'gdown' to requirements.txt")
 
-    print("[Model] Downloading model from Google Drive...")
-    tmp_path = MODEL_PATH + ".part"
-    if os.path.exists(tmp_path):
-        os.remove(tmp_path)
+    if have_folder:
+        print("[Model] Downloading Drive folder...")
+        tmp_dir = os.path.join(MODEL_DIR, "_download")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    out = gdown.download(MODEL_URL, tmp_path, quiet=False, fuzzy=True)
-    if not out or not os.path.exists(tmp_path):
-        raise RuntimeError(
-            "Google Drive download failed. Make sure the file is shared as "
-            "'Anyone with the link'."
-        )
+        files = gdown.download_folder(url=MODEL_FOLDER_URL, output=tmp_dir,
+                                      quiet=False, use_cookies=False)
+        if not files:
+            raise RuntimeError("Drive folder download failed. Share the folder as "
+                               "'Anyone with the link' and check the URL.")
 
-    size = os.path.getsize(tmp_path)
-    with open(tmp_path, "rb") as f:
-        head = f.read(512).lstrip().lower()
-    if size < 100_000 or head.startswith(b"<!doctype") or head.startswith(b"<html"):
-        os.remove(tmp_path)
-        raise RuntimeError(
-            "Downloaded file is not a model (Drive returned a web page). "
-            "Check the sharing settings and the link."
-        )
+        matches = [f for f in files if os.path.basename(f).lower() == MODEL_NAME.lower()]
+        if not matches:
+            raise RuntimeError(f"'{MODEL_NAME}' not found in the Drive folder. "
+                               f"Files found: {[os.path.basename(f) for f in files]}")
+        if len(matches) > 1:
+            print(f"[Model] WARNING: {len(matches)} files named {MODEL_NAME}; using {matches[0]}")
 
-    os.replace(tmp_path, MODEL_PATH)
-    print(f"[Model] Download complete: {MODEL_PATH} ({size / 1_048_576:.1f} MB)")
+        src = matches[0]
+        if not _looks_like_model(src):
+            raise RuntimeError("Downloaded file is not a model (Drive returned a web page).")
+
+        os.replace(src, MODEL_PATH)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    else:
+        print("[Model] No folder link set. Downloading single file from MODEL_URL...")
+        tmp_path = MODEL_PATH + ".part"
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        out = gdown.download(MODEL_URL, tmp_path, quiet=False, fuzzy=True)
+        if not out or not os.path.exists(tmp_path):
+            raise RuntimeError("Google Drive download failed. Make sure the file is shared as "
+                               "'Anyone with the link'.")
+        if not _looks_like_model(tmp_path):
+            os.remove(tmp_path)
+            raise RuntimeError("Downloaded file is not a model (Drive returned a web page).")
+        os.replace(tmp_path, MODEL_PATH)
+
+    print(f"[Model] Ready: {MODEL_PATH} ({os.path.getsize(MODEL_PATH) / 1_048_576:.1f} MB)")
+
+
+def model_fingerprint(path):
+    """Size, modified time and SHA-256 prefix, so you can confirm WHICH best.pt is loaded."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    st = os.stat(path)
+    return {
+        "path": os.path.abspath(path),
+        "size_mb": round(st.st_size / 1_048_576, 2),
+        "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+        "sha256": h.hexdigest()[:16],
+    }
 
 
 ensure_model_file()
@@ -83,6 +131,8 @@ try:
 except Exception as e:
     print(f"[Model] FATAL: could not load '{MODEL_PATH}': {type(e).__name__}: {e}")
     raise
+MODEL_INFO = model_fingerprint(MODEL_PATH)
+print(f"[Model] Loaded: {MODEL_INFO}")
 print(f"This model can detect: {model.names}")
 
 ESP32_CAM_URL = os.environ.get("ESP32_CAM_URL", "http://192.168.1.119:81/stream")
@@ -151,6 +201,10 @@ AGNOSTIC_NMS = os.environ.get("AGNOSTIC_NMS", "0") == "1"
 # If a healthy box and a disease box cover the same plant, the disease label must
 # beat the healthy one by at least this much confidence, otherwise "healthy" wins.
 DISEASE_MARGIN = float(os.environ.get("DISEASE_MARGIN", "0.10"))
+# Two boxes count as "the same object" for the healthy-vs-disease comparison when
+# their IoU is at least this. (A small diseased-leaf box inside a big healthy-plant
+# box is NOT the same object, so both are kept.)
+SAME_OBJECT_IOU = float(os.environ.get("SAME_OBJECT_IOU", "0.50"))
 
 # Prints raw model output once per second so you can see what the model sees.
 DEBUG_DETECT = os.environ.get("DEBUG_DETECT", "1") == "1"
@@ -642,15 +696,17 @@ DISEASE_CLASSES = VALID_CLASSES - {"healthy"}
 
 
 def resolve_healthy_vs_disease(dets):
-    """For two boxes on the same plant (containment >= 0.6) where one says healthy and the
-    other says a disease: keep the disease only if it is clearly more confident."""
+    """For two boxes on the SAME object (IoU >= SAME_OBJECT_IOU) where one says healthy
+    and the other says a disease: keep the disease only if it is clearly more confident.
+    A small diseased-leaf box sitting inside a big healthy-plant box is a different
+    object, so both are kept (previously the healthy plant box was silently deleted)."""
     out = []
     for d in dets:
         drop = False
         d_dis = d["name"] in DISEASE_CLASSES
         d_healthy = d["name"] == "healthy"
         for o in dets:
-            if o is d or containment(d["box"], o["box"]) < 0.6:
+            if o is d or compute_iou(d["box"], o["box"]) < SAME_OBJECT_IOU:
                 continue
             o_dis = o["name"] in DISEASE_CLASSES
             o_healthy = o["name"] == "healthy"
@@ -1594,6 +1650,7 @@ def debug_api():
     with debug_lock:
         return jsonify({
             **debug_info,
+            "model_file": MODEL_INFO,
             "settings": {
                 "strict_filter": STRICT_FILTER,
                 "conf_threshold": CONF_THRESHOLD,
@@ -1601,6 +1658,7 @@ def debug_api():
                 "min_conf_disease": MIN_CONF_DISEASE,
                 "min_frames_to_confirm": MIN_FRAMES_TO_CONFIRM,
                 "disease_margin": DISEASE_MARGIN,
+                "same_object_iou": SAME_OBJECT_IOU,
                 "disease_color_check": DISEASE_COLOR_CHECK,
                 "min_lesion_ratio": MIN_LESION_RATIO,
                 "agnostic_nms": AGNOSTIC_NMS,
@@ -1699,6 +1757,7 @@ def health():
     return jsonify({
         "status": "ok",
         "model_loaded": model is not None,
+        "model_file": MODEL_INFO,
         "camera_online": is_camera_online(),
         "session_active": active,
     })
