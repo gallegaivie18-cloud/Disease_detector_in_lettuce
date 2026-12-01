@@ -20,7 +20,64 @@ from supabase import create_client, Client
 # ======================================================================
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # reject uploads > 10 MB
-MODEL_PATH = os.environ.get("MODEL_PATH", "https://drive.google.com/file/d/158FSrwhR9T5IKyPUtzs2B5hqNe63oJWL/view?usp=sharing")  # e.g. best.onnx for faster CPU
+
+# ---------- Model (downloaded from Google Drive) ----------
+# 1) In Google Drive: right-click best.pt -> Share -> "Anyone with the link".
+# 2) Paste the share link below (or set MODEL_URL as an environment variable
+#    on Railway, which is the better option).
+MODEL_PATH = os.environ.get("MODEL_PATH", "best.pt")
+MODEL_URL = os.environ.get(
+    "MODEL_URL", "PASTE_YOUR_GOOGLE_DRIVE_SHARE_LINK_HERE"
+).strip()
+FORCE_REDOWNLOAD = os.environ.get("FORCE_REDOWNLOAD", "0") == "1"
+
+
+def ensure_model_file():
+    """Downloads best.pt from Google Drive if it isn't on disk yet.
+    Downloads to a .part file first, so a failed download never leaves a
+    broken best.pt behind."""
+    have_file = os.path.exists(MODEL_PATH) and os.path.getsize(MODEL_PATH) > 100_000
+    if have_file and not FORCE_REDOWNLOAD:
+        print(f"[Model] Using existing file: {MODEL_PATH}")
+        return
+
+    if not MODEL_URL or MODEL_URL.startswith("PASTE_YOUR"):
+        print("[Model] No MODEL_URL set and no local model file found.")
+        return
+
+    try:
+        import gdown
+    except ImportError:
+        raise RuntimeError("gdown is not installed. Add 'gdown' to requirements.txt")
+
+    print("[Model] Downloading model from Google Drive...")
+    tmp_path = MODEL_PATH + ".part"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+
+    out = gdown.download(MODEL_URL, tmp_path, quiet=False, fuzzy=True)
+    if not out or not os.path.exists(tmp_path):
+        raise RuntimeError(
+            "Google Drive download failed. Make sure the file is shared as "
+            "'Anyone with the link'."
+        )
+
+    size = os.path.getsize(tmp_path)
+    with open(tmp_path, "rb") as f:
+        head = f.read(512).lstrip().lower()
+    if size < 100_000 or head.startswith(b"<!doctype") or head.startswith(b"<html"):
+        os.remove(tmp_path)
+        raise RuntimeError(
+            "Downloaded file is not a model (Drive returned a web page). "
+            "Check the sharing settings and the link."
+        )
+
+    os.replace(tmp_path, MODEL_PATH)
+    print(f"[Model] Download complete: {MODEL_PATH} ({size / 1_048_576:.1f} MB)")
+
+
+ensure_model_file()
+
 try:
     model = YOLO(MODEL_PATH)
 except Exception as e:
@@ -44,18 +101,25 @@ CLIENT_IDLE_TIMEOUT = 12.0  # seconds without yielding a frame before ending cli
 SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 
 # ---------- Supabase ----------
+# The key is read ONLY from the environment (no hardcoded default).
+# Set SUPABASE_URL and SUPABASE_KEY in your Railway variables.
 SUPABASE_URL = os.environ.get(
     "SUPABASE_URL", "https://jodqigqgnxiakhcdnzlw.supabase.co"
 )
-SUPABASE_KEY = os.environ.get(
-    "SUPABASE_KEY", "sb_publishable_aBUBA9pGcHeCqoY7roQOeQ_x75IS62V"
-)
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
 
 TABLE_LIVE = "live_sessions"
 TABLE_SCAN = "scheduled_scans"
 SNAPSHOT_BUCKET = "session_snapshots"
+
+# Diseases that are NOT one of the 4 standard classes are always counted in
+# total_diseases_detected. To also store them in their own column, create an
+# integer column "other_disease_count" (default 0) in BOTH tables, then set
+# SAVE_OTHER_DISEASE_COLUMN=1. Leave it at 0 until the column exists, or the
+# inserts will fail.
+SAVE_OTHER_DISEASE_COLUMN = os.environ.get("SAVE_OTHER_DISEASE_COLUMN", "0") == "1"
 
 supabase: Client = None
 if SUPABASE_KEY:
@@ -67,27 +131,36 @@ if SUPABASE_KEY:
 
 # ---------- Tuning ----------
 INFER_INTERVAL = float(os.environ.get("INFER_INTERVAL", "0.0"))  # 0 = run as fast as the model allows
-INFER_IMGSZ = int(os.environ.get("INFER_IMGSZ", "480"))  # 416/320 = faster, 640 = more detail
+INFER_IMGSZ = int(os.environ.get("INFER_IMGSZ", "640"))  # 640 = more detail (small/sick plants), 416/320 = faster
 JPEG_QUALITY = 75
 MEMORY_TIME = 15.0
 CHUNK_SIZE = 8192
-IOU_MATCH_THRESHOLD = 0.15
+IOU_MATCH_THRESHOLD = 0.30  # was 0.15: too low, different plants got merged into one track
 # A box appears after it has been seen this many times. 1 = show immediately.
 MIN_FRAMES_TO_CONFIRM = int(os.environ.get("MIN_FRAMES_TO_CONFIRM", "1"))
 
 # ---------- Lettuce filter ----------
 # STRICT_FILTER=0 (default): only a confidence check is applied. Every detection
-#   above the floor gets a box. This is what you want when boxes don't show up.
-# STRICT_FILTER=1: also applies the old size / shape / green-ratio / "curly"
-#   edge-density checks. Those were rejecting real (blurry) ESP32-CAM lettuce.
+#   above the floor gets a box.
+# STRICT_FILTER=1: also applies size / shape / green-ratio / edge-density checks.
 STRICT_FILTER = os.environ.get("STRICT_FILTER", "0") == "1"
+
+# Do NOT use class-agnostic NMS: it throws away every overlapping box of a
+# different class, so the model can never show "healthy" and "disease" candidates
+# side by side.
+AGNOSTIC_NMS = os.environ.get("AGNOSTIC_NMS", "0") == "1"
+# If a healthy box and a disease box cover the same plant, the disease label must
+# beat the healthy one by at least this much confidence, otherwise "healthy" wins.
+DISEASE_MARGIN = float(os.environ.get("DISEASE_MARGIN", "0.10"))
 
 # Prints raw model output once per second so you can see what the model sees.
 DEBUG_DETECT = os.environ.get("DEBUG_DETECT", "1") == "1"
 
 CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.15"))  # model-level floor
 MIN_CONF_HEALTHY = float(os.environ.get("MIN_CONF_HEALTHY", "0.20"))
-MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.20"))
+MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.30"))
+# Per-class overrides. Any class not listed here (healthy aside) uses
+# MIN_CONF_DISEASE automatically.
 CLASS_MIN_CONF = {
     "healthy": MIN_CONF_HEALTHY,
     "downy mildew": MIN_CONF_DISEASE,
@@ -125,17 +198,27 @@ VEL_DEADZONE = 20.0      # px/s below this is treated as "not moving" (kills jit
 VEL_MAX = 500.0          # px/s sanity cap
 
 # ---------- Colors & class-name handling ----------
+# BGR colors. The 4 standard classes have fixed colors; every OTHER class that
+# exists in your best.pt is given a color automatically from EXTRA_COLORS.
 COLOR_MAP = {
     "healthy": (0, 255, 0),
     "downy mildew": (0, 165, 255),
     "powdery mildew": (128, 0, 128),
     "bacterial leaf spot": (0, 0, 255),
 }
+EXTRA_COLORS = [
+    (255, 128, 0),    # blue-ish
+    (0, 255, 255),    # yellow
+    (255, 0, 255),    # magenta
+    (255, 255, 0),    # cyan
+    (0, 128, 255),    # orange
+    (128, 128, 0),    # teal
+    (180, 105, 255),  # pink
+    (0, 215, 255),    # gold
+]
 DEFAULT_COLOR = (200, 200, 200)
 
-VALID_CLASSES = {name.lower() for name in COLOR_MAP.keys()}
-
-# Other spellings the model might use, mapped to the 4 canonical names.
+# Other spellings the model might use, mapped to canonical names.
 CLASS_ALIASES = {
     "healthy lettuce": "healthy",
     "lettuce healthy": "healthy",
@@ -161,14 +244,25 @@ def get_class_color(class_name: str):
     return COLOR_MAP.get(class_name.strip().lower(), DEFAULT_COLOR)
 
 
-# Warn at startup if any model class won't count toward the totals.
+# Register EVERY class the model knows, so each one is boxed, colored and counted.
 _mapped = {i: class_name_of(i) for i in model.names}
 print(f"[Model] Normalized class names: {_mapped}")
-_unmapped = [f"{i}:{model.names[i]}" for i, n in _mapped.items() if n not in VALID_CLASSES]
-if _unmapped:
-    print(f"[Model] NOTE: these classes get a grey box but are NOT counted: {_unmapped}")
-    print("[Model] Edit COLOR_MAP / CLASS_ALIASES if they should be counted.")
 
+_extra_i = 0
+for _cid, _n in _mapped.items():
+    if _n and _n not in COLOR_MAP:
+        COLOR_MAP[_n] = EXTRA_COLORS[_extra_i % len(EXTRA_COLORS)]
+        _extra_i += 1
+        print(f"[Model] New class '{_n}' registered as a disease (counted in totals).")
+
+VALID_CLASSES = {name.lower() for name in COLOR_MAP.keys()}
+
+if "healthy" not in {n for n in _mapped.values()}:
+    print("[Model] NOTE: your model has no 'healthy' class. Every detection will "
+          "be counted as a disease.")
+
+# The 4 standard classes that have their own Supabase columns.
+STANDARD_CLASSES = {"healthy", "downy mildew", "powdery mildew", "bacterial leaf spot"}
 
 GREEN_LO = np.array([25, 35, 25])
 GREEN_HI = np.array([95, 255, 255])
@@ -220,7 +314,8 @@ def validate_lettuce_detection(frame, box, conf, class_name):
     Only when STRICT_FILTER=1: box size/shape, green ratio, and edge density.
     """
     try:
-        min_conf = CLASS_MIN_CONF.get(class_name, MIN_CONF_DISEASE)
+        default_min = MIN_CONF_HEALTHY if class_name == "healthy" else MIN_CONF_DISEASE
+        min_conf = CLASS_MIN_CONF.get(class_name, default_min)
         if conf < min_conf:
             return False, f"{class_name} conf {conf:.2f} < {min_conf:.2f}"
 
@@ -281,6 +376,39 @@ def health_label_for(diseased: int) -> str:
     if diseased <= 4:
         return "Moderate Infection"
     return "Severe Infection"
+
+
+def split_counts(counts):
+    """From a {class: count} dict -> the numbers every save/notification needs.
+    'diseased' includes EVERY non-healthy class, including diseases that are not
+    one of the 4 standard ones."""
+    healthy = counts.get("healthy", 0)
+    powdery = counts.get("powdery mildew", 0)
+    downy = counts.get("downy mildew", 0)
+    bacterial = counts.get("bacterial leaf spot", 0)
+    other = sum(c for n, c in counts.items() if n not in STANDARD_CLASSES)
+    diseased = powdery + downy + bacterial + other
+    return healthy, powdery, downy, bacterial, other, diseased
+
+
+def build_db_row(counts, avg_conf, duration=None):
+    """Builds the dict that is inserted into Supabase."""
+    healthy, powdery, downy, bacterial, other, diseased = split_counts(counts)
+    row = {
+        "overall_health": health_label_for(diseased),
+        "overall_confidence": round(avg_conf, 4),
+        "healthy_count": healthy,
+        "powdery_mildew_count": powdery,
+        "downy_mildew_count": downy,
+        "bacterial_leaf_spot_count": bacterial,
+        "total_diseases_detected": diseased,
+        "total_unique_plants": healthy + diseased,
+    }
+    if duration is not None:
+        row["session_duration_seconds"] = duration
+    if SAVE_OTHER_DISEASE_COLUMN:
+        row["other_disease_count"] = other
+    return row
 
 
 # ======================================================================
@@ -467,6 +595,32 @@ def compute_iou(a, b):
     return inter / float(areaA + areaB - inter + 1e-6)
 
 
+# Every class except "healthy" is a disease (includes your own custom diseases).
+DISEASE_CLASSES = VALID_CLASSES - {"healthy"}
+
+
+def resolve_healthy_vs_disease(dets):
+    """For two boxes on the same plant (IoU >= 0.5) where one says healthy and the
+    other says a disease: keep the disease only if it is clearly more confident."""
+    out = []
+    for d in dets:
+        drop = False
+        d_dis = d["name"] in DISEASE_CLASSES
+        d_healthy = d["name"] == "healthy"
+        for o in dets:
+            if o is d or compute_iou(d["box"], o["box"]) < 0.5:
+                continue
+            o_dis = o["name"] in DISEASE_CLASSES
+            o_healthy = o["name"] == "healthy"
+            if d_dis and o_healthy and d["conf"] < o["conf"] + DISEASE_MARGIN:
+                drop = True      # disease claim is not clearly stronger than healthy
+            elif d_healthy and o_dis and o["conf"] >= d["conf"] + DISEASE_MARGIN:
+                drop = True      # healthy loses to a clearly stronger disease claim
+        if not drop:
+            out.append(d)
+    return out
+
+
 def dedupe_detections(dets):
     """Drops duplicate overlapping boxes so only one box is shown per plant."""
     kept = []
@@ -510,8 +664,8 @@ def tracker_update(detections, now, frame_ts=None):
 
 def compute_class_counts(snapshot):
     """
-    Counts every confirmed track by class (only the 4 known classes are counted;
-    anything else still gets a box but doesn't change the totals).
+    Counts every confirmed track by class. Every class in your model is counted
+    (healthy and all diseases, including custom ones).
     """
     counts = {}
     for tr in snapshot:
@@ -550,27 +704,11 @@ def _build_session_row():
         counts[class_name] = counts.get(class_name, 0) + 1
         confs.append(tr.best_confidence())
 
-    healthy = counts.get("healthy", 0)
-    powdery = counts.get("powdery mildew", 0)
-    downy = counts.get("downy mildew", 0)
-    bacterial = counts.get("bacterial leaf spot", 0)
-    diseased = powdery + downy + bacterial
-
     with session_lock:
         start_ts = session_start_time
     duration = int(time.time() - start_ts) if start_ts else 0
 
-    row = {
-        "overall_health": health_label_for(diseased),
-        "overall_confidence": round(sum(confs) / len(confs), 4),
-        "healthy_count": healthy,
-        "powdery_mildew_count": powdery,
-        "downy_mildew_count": downy,
-        "bacterial_leaf_spot_count": bacterial,
-        "total_diseases_detected": diseased,
-        "total_unique_plants": healthy + diseased,
-        "session_duration_seconds": duration,
-    }
+    row = build_db_row(counts, sum(confs) / len(confs), duration)
     return row, len(confirmed), raw_track_count
 
 
@@ -608,17 +746,7 @@ def save_session_to_supabase(force: bool = False):
         with session_lock:
             start_ts = session_start_time
         duration = int(time.time() - start_ts) if start_ts else 0
-        row = {
-            "overall_health": health_label_for(0),
-            "overall_confidence": 0.0,
-            "healthy_count": 0,
-            "powdery_mildew_count": 0,
-            "downy_mildew_count": 0,
-            "bacterial_leaf_spot_count": 0,
-            "total_diseases_detected": 0,
-            "total_unique_plants": 0,
-            "session_duration_seconds": duration,
-        }
+        row = build_db_row({}, 0.0, duration)
 
     snapshot_frame = _capture_annotated_snapshot()
     image_url = None
@@ -933,7 +1061,7 @@ def detect_lettuce(frame):
             conf=CONF_THRESHOLD,
             imgsz=INFER_IMGSZ,
             verbose=False,
-            agnostic_nms=True,  # one box per plant even if classes disagree
+            agnostic_nms=AGNOSTIC_NMS,
             max_det=30,
         )
     r0 = results[0]
@@ -967,7 +1095,11 @@ def detect_lettuce(frame):
 
         clean.append({"cls_id": cls_id, "name": cls_name, "conf": conf, "box": box})
 
-    clean = dedupe_detections(clean)
+    clean = dedupe_detections(resolve_healthy_vs_disease(clean))
+    survivors = {tuple(d["box"]) for d in clean}
+    for r in rows:
+        if r["result"] == "kept" and r["box"] is not None and tuple(r["box"]) not in survivors:
+            r["result"] = "dropped: lost healthy-vs-disease margin or overlap"
     _store_debug(frame, rows, len(clean))
     return clean
 
@@ -1059,7 +1191,7 @@ def draw_tracks_and_summary(frame):
         if x2 - x1 < 4 or y2 - y1 < 4:
             continue
 
-        base = get_class_color(name)  # unknown classes get a grey box
+        base = get_class_color(name)
         color = tuple(int(c * alpha) for c in base)
         thickness = 3 if age <= STALE_AFTER else 2  # thinner = remembered, not live
 
@@ -1087,11 +1219,7 @@ def draw_tracks_and_summary(frame):
 
     # 2. Summary counts: every confirmed track, regardless of age or frame content.
     counts = compute_class_counts(snapshot)
-
-    powdery = counts.get("powdery mildew", 0)
-    downy = counts.get("downy mildew", 0)
-    bacterial = counts.get("bacterial leaf spot", 0)
-    diseased_total = powdery + downy + bacterial
+    _, _, _, _, _, diseased_total = split_counts(counts)
 
     # 3. Draw summary bar with total diseases, positioned at Y=80
     summary_text = f"Total diseases: {diseased_total}"
@@ -1192,7 +1320,7 @@ def analyze_image(frame):
     counts, confs = {}, []
     for d in dets:
         print(f"[Analyze] Accepted: class={d['name']} conf={d['conf']:.3f}")
-        if d["name"] in VALID_CLASSES:  # totals only use the 4 known classes
+        if d["name"] in VALID_CLASSES:
             counts[d["name"]] = counts.get(d["name"], 0) + 1
             confs.append(d["conf"])
 
@@ -1201,41 +1329,34 @@ def analyze_image(frame):
 
 
 def save_scan_to_supabase(counts, avg_conf):
-    healthy = counts.get("healthy", 0)
-    powdery = counts.get("powdery mildew", 0)
-    downy = counts.get("downy mildew", 0)
-    bacterial = counts.get("bacterial leaf spot", 0)
-    diseased = powdery + downy + bacterial
+    """Returns the result row (also sent back to the app)."""
+    healthy, powdery, downy, bacterial, other, diseased = split_counts(counts)
     total = healthy + diseased
 
-    row = {
-        "overall_health": health_label_for(diseased),
-        "overall_confidence": round(avg_conf, 4),
-        "healthy_count": healthy,
-        "powdery_mildew_count": powdery,
-        "downy_mildew_count": downy,
-        "bacterial_leaf_spot_count": bacterial,
-        "total_diseases_detected": diseased,
-        "total_unique_plants": total,
-    }
+    db_row = build_db_row(counts, avg_conf)
+
+    # What the app receives: the DB row plus a full per-class breakdown.
+    result = dict(db_row)
+    result["other_disease_count"] = other
+    result["class_counts"] = dict(counts)
 
     if supabase is None:
         print("[Supabase] Not configured, scan not saved.")
-        return row
+        return result
 
     if total == 0:
         print("[Scan] No confident detection, nothing saved.")
-        return row
+        return result
 
     try:
-        supabase.table(TABLE_SCAN).insert(row).execute()
+        supabase.table(TABLE_SCAN).insert(db_row).execute()
         print(
-            f"[Scan] Saved to {TABLE_SCAN}: {row['overall_health']} | "
+            f"[Scan] Saved to {TABLE_SCAN}: {db_row['overall_health']} | "
             f"healthy={healthy} diseased={diseased}"
         )
     except Exception as e:
         print(f"[Supabase] Scan insert failed: {type(e).__name__}: {e}")
-    return row
+    return result
 
 
 def push_notification(row):
@@ -1251,12 +1372,9 @@ def push_notification(row):
         msg = f"{total} plant(s) scanned, all healthy."
     else:
         parts = []
-        if row["downy_mildew_count"]:
-            parts.append(f"{row['downy_mildew_count']} downy mildew")
-        if row["powdery_mildew_count"]:
-            parts.append(f"{row['powdery_mildew_count']} powdery mildew")
-        if row["bacterial_leaf_spot_count"]:
-            parts.append(f"{row['bacterial_leaf_spot_count']} bacterial leaf spot")
+        for name, count in (row.get("class_counts") or {}).items():
+            if name != "healthy" and count:
+                parts.append(f"{count} {name}")
         title = f"{diseased} diseased lettuce detected"
         msg = (
             f"{healthy} healthy, {diseased} diseased ({', '.join(parts)}). "
@@ -1391,7 +1509,6 @@ def upload():
 
         total = sum(counts.values())
         if total == 0:
-            # Not an error any more: tell the app what happened and show raw detections.
             print(f"[Upload] No confident detection. detections={detections}")
             return jsonify({
                 "ok": True,
@@ -1427,10 +1544,14 @@ def debug_api():
                 "min_conf_healthy": MIN_CONF_HEALTHY,
                 "min_conf_disease": MIN_CONF_DISEASE,
                 "min_frames_to_confirm": MIN_FRAMES_TO_CONFIRM,
+                "disease_margin": DISEASE_MARGIN,
+                "agnostic_nms": AGNOSTIC_NMS,
                 "imgsz": INFER_IMGSZ,
             },
             "model_names": {str(k): v for k, v in model.names.items()},
             "normalized_names": {str(k): v for k, v in _mapped.items()},
+            "counted_classes": sorted(VALID_CLASSES),
+            "disease_classes": sorted(DISEASE_CLASSES),
         })
 
 
@@ -1497,6 +1618,20 @@ def history():
         return jsonify({"source": source, "records": res.data or []})
     except Exception as e:
         return jsonify({"error": str(e)})
+
+
+@app.route("/snapshot")
+def snapshot():
+    """Returns the newest raw camera frame (no boxes) as a JPEG.
+    Use it to collect training photos from the ESP32-CAM: open /snapshot and save the image."""
+    with frame_lock:
+        frame = latest_frame.copy() if latest_frame is not None else None
+    if frame is None:
+        return jsonify({"error": "no frame yet"}), 404
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    if not ok:
+        return jsonify({"error": "encode failed"}), 500
+    return Response(buf.tobytes(), mimetype="image/jpeg")
 
 
 @app.route("/health")
