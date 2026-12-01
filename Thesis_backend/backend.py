@@ -1,7 +1,6 @@
-
-
 import atexit
 import signal
+import re
 import cv2
 import time
 import threading
@@ -66,31 +65,44 @@ if SUPABASE_KEY:
     except Exception as e:
         print(f"[Supabase] Init failed: {e}")
 
-# ---------- Tuning & Automated Lettuce-Exclusive Filtering ----------
+# ---------- Tuning ----------
 INFER_INTERVAL = float(os.environ.get("INFER_INTERVAL", "0.0"))  # 0 = run as fast as the model allows
 INFER_IMGSZ = int(os.environ.get("INFER_IMGSZ", "480"))  # 416/320 = faster, 640 = more detail
 JPEG_QUALITY = 75
 MEMORY_TIME = 15.0
 CHUNK_SIZE = 8192
 IOU_MATCH_THRESHOLD = 0.15
-MIN_FRAMES_TO_CONFIRM = int(os.environ.get("MIN_FRAMES_TO_CONFIRM", "3"))  # must be seen N times
+# A box appears after it has been seen this many times. 1 = show immediately.
+MIN_FRAMES_TO_CONFIRM = int(os.environ.get("MIN_FRAMES_TO_CONFIRM", "1"))
 
-# ---------- Curly-lettuce-only strict filter (all tunable via env vars) ----------
-CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.40"))  # model-level floor
+# ---------- Lettuce filter ----------
+# STRICT_FILTER=0 (default): only a confidence check is applied. Every detection
+#   above the floor gets a box. This is what you want when boxes don't show up.
+# STRICT_FILTER=1: also applies the old size / shape / green-ratio / "curly"
+#   edge-density checks. Those were rejecting real (blurry) ESP32-CAM lettuce.
+STRICT_FILTER = os.environ.get("STRICT_FILTER", "0") == "1"
+
+# Prints raw model output once per second so you can see what the model sees.
+DEBUG_DETECT = os.environ.get("DEBUG_DETECT", "1") == "1"
+
+CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.15"))  # model-level floor
+MIN_CONF_HEALTHY = float(os.environ.get("MIN_CONF_HEALTHY", "0.20"))
+MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.20"))
 CLASS_MIN_CONF = {
-    "healthy": float(os.environ.get("MIN_CONF_HEALTHY", "0.60")),
-    "downy mildew": float(os.environ.get("MIN_CONF_DISEASE", "0.50")),
-    "powdery mildew": float(os.environ.get("MIN_CONF_DISEASE", "0.50")),
-    "bacterial leaf spot": float(os.environ.get("MIN_CONF_DISEASE", "0.50")),
+    "healthy": MIN_CONF_HEALTHY,
+    "downy mildew": MIN_CONF_DISEASE,
+    "powdery mildew": MIN_CONF_DISEASE,
+    "bacterial leaf spot": MIN_CONF_DISEASE,
 }
 MIN_FRAME_SIDE = 64                      # reject tiny / corrupt images
-MIN_SCENE_GREEN_RATIO = float(os.environ.get("MIN_SCENE_GREEN_RATIO", "0.05"))  # whole frame must contain some plant green
-MIN_BOX_AREA_RATIO = float(os.environ.get("MIN_BOX_AREA_RATIO", "0.01"))        # box too tiny = noise
-MAX_BOX_AREA_RATIO = float(os.environ.get("MAX_BOX_AREA_RATIO", "0.90"))        # box covering everything = not a plant
-MIN_ASPECT, MAX_ASPECT = 0.4, 2.5        # a lettuce head is roughly round, not a thin strip
-MIN_GREEN_HEALTHY = float(os.environ.get("MIN_GREEN_HEALTHY", "0.40"))          # healthy = mostly green leaf
-MIN_GREEN_DISEASED = float(os.environ.get("MIN_GREEN_DISEASED", "0.15"))        # diseased = lesions allowed, leaf still green
-MIN_EDGE_DENSITY = float(os.environ.get("MIN_EDGE_DENSITY", "0.04"))            # curly/ruffled leaves have many edges
+# The settings below are only used when STRICT_FILTER=1
+MIN_SCENE_GREEN_RATIO = float(os.environ.get("MIN_SCENE_GREEN_RATIO", "0.05"))
+MIN_BOX_AREA_RATIO = float(os.environ.get("MIN_BOX_AREA_RATIO", "0.01"))
+MAX_BOX_AREA_RATIO = float(os.environ.get("MAX_BOX_AREA_RATIO", "0.90"))
+MIN_ASPECT, MAX_ASPECT = 0.4, 2.5
+MIN_GREEN_HEALTHY = float(os.environ.get("MIN_GREEN_HEALTHY", "0.40"))
+MIN_GREEN_DISEASED = float(os.environ.get("MIN_GREEN_DISEASED", "0.15"))
+MIN_EDGE_DENSITY = float(os.environ.get("MIN_EDGE_DENSITY", "0.04"))
 
 SESSION_FLUSH_INTERVAL = 60  # seconds (optional periodic flush if enabled)
 ENABLE_PERIODIC_FLUSH = os.environ.get("ENABLE_PERIODIC_FLUSH", "0") == "1"
@@ -107,15 +119,12 @@ DEDUPE_IOU = 0.70        # overlapping detections above this are merged (keeps b
 ANNOTATED_SNAPSHOT_EVERY = 2.0  # seconds between cached annotated frames
 
 # ---------- Latency compensation (motion prediction) ----------
-# Boxes come from a frame that is a few hundred ms old. We estimate each box's
-# velocity and project it forward to "now", so boxes sit on the plant in the
-# LIVE video and keep moving smoothly between detections.
 MAX_EXTRAPOLATE = 0.50   # max seconds to project ahead
 VEL_EMA_ALPHA = 0.5      # smoothing of the velocity estimate
 VEL_DEADZONE = 20.0      # px/s below this is treated as "not moving" (kills jitter drift)
 VEL_MAX = 500.0          # px/s sanity cap
 
-# ---------- Colors & Strict Whitelist ----------
+# ---------- Colors & class-name handling ----------
 COLOR_MAP = {
     "healthy": (0, 255, 0),
     "downy mildew": (0, 165, 255),
@@ -126,9 +135,39 @@ DEFAULT_COLOR = (200, 200, 200)
 
 VALID_CLASSES = {name.lower() for name in COLOR_MAP.keys()}
 
+# Other spellings the model might use, mapped to the 4 canonical names.
+CLASS_ALIASES = {
+    "healthy lettuce": "healthy",
+    "lettuce healthy": "healthy",
+    "bacterial spot": "bacterial leaf spot",
+    "bacterial leafspot": "bacterial leaf spot",
+    "bacterial": "bacterial leaf spot",
+    "downy": "downy mildew",
+    "powdery": "powdery mildew",
+}
+
+
+def normalize_name(raw) -> str:
+    """'Downy_Mildew', 'downy-mildew', ' Downy  Mildew ' -> 'downy mildew'."""
+    n = re.sub(r"[\s_\-]+", " ", str(raw).strip().lower())
+    return CLASS_ALIASES.get(n, n)
+
+
+def class_name_of(cls_id) -> str:
+    return normalize_name(model.names.get(cls_id, ""))
+
 
 def get_class_color(class_name: str):
     return COLOR_MAP.get(class_name.strip().lower(), DEFAULT_COLOR)
+
+
+# Warn at startup if any model class won't count toward the totals.
+_mapped = {i: class_name_of(i) for i in model.names}
+print(f"[Model] Normalized class names: {_mapped}")
+_unmapped = [f"{i}:{model.names[i]}" for i, n in _mapped.items() if n not in VALID_CLASSES]
+if _unmapped:
+    print(f"[Model] NOTE: these classes get a grey box but are NOT counted: {_unmapped}")
+    print("[Model] Edit COLOR_MAP / CLASS_ALIASES if they should be counted.")
 
 
 GREEN_LO = np.array([25, 35, 25])
@@ -158,8 +197,9 @@ def is_valid_frame(frame) -> bool:
 
 
 def frame_has_plant_scene(frame) -> bool:
-    """Scene gate: if the whole frame has almost no plant-green, there can't be
-    lettuce in it, so skip detection entirely (fail closed)."""
+    """Scene gate (strict mode only): skip detection if the frame has almost no green."""
+    if not STRICT_FILTER:
+        return True
     try:
         small = cv2.resize(frame, (160, 120), interpolation=cv2.INTER_AREA)
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
@@ -170,22 +210,22 @@ def frame_has_plant_scene(frame) -> bool:
             return False
         return True
     except Exception:
-        return False
+        return True  # never block on a filter crash
 
 
 def validate_lettuce_detection(frame, box, conf, class_name):
     """
-    Strict curly-lettuce validation, applied once per detection. Returns
-    (ok, reason). Every check must pass, and any error rejects the detection.
-      1. per-class confidence floor (healthy needs more certainty)
-      2. box size and shape sanity
-      3. green foliage ratio (stricter for healthy than for diseased)
-      4. edge density, which separates ruffled/curly leaves from smooth objects
+    Returns (ok, reason).
+    Always: per-class confidence floor.
+    Only when STRICT_FILTER=1: box size/shape, green ratio, and edge density.
     """
     try:
-        min_conf = CLASS_MIN_CONF.get(class_name, 1.0)
+        min_conf = CLASS_MIN_CONF.get(class_name, MIN_CONF_DISEASE)
         if conf < min_conf:
             return False, f"{class_name} conf {conf:.2f} < {min_conf:.2f}"
+
+        if not STRICT_FILTER:
+            return True, "ok"
 
         x1, y1, x2, y2 = box
         h, w = frame.shape[:2]
@@ -229,7 +269,8 @@ def validate_lettuce_detection(frame, box, conf, class_name):
 
         return True, "ok"
     except Exception as e:
-        return False, f"validation error {type(e).__name__}: {e}"
+        # Don't throw away a real detection because the filter itself crashed.
+        return True, f"validation error ignored ({type(e).__name__})"
 
 
 def health_label_for(diseased: int) -> str:
@@ -287,6 +328,13 @@ def is_camera_online() -> bool:
         return (time.time() - last_frame_push_time) <= CAM_ONLINE_TIMEOUT
 
 
+# Latest raw model output + why each detection was kept/rejected (/api/debug)
+debug_lock = threading.Lock()
+debug_info = {"time": None, "frame_shape": None, "raw_count": 0,
+              "kept_count": 0, "detections": []}
+_last_debug_print = 0.0
+
+
 # ======================================================================
 # Session state
 # ======================================================================
@@ -318,8 +366,6 @@ class Track:
         self.smooth_conf = float(conf)
         fb = tuple(float(v) for v in box)
         # anim = (start_box, target_box, start_time, velocity(px/s), frame_ts)
-        # Display position is a pure function of time, so every viewer and every
-        # saved snapshot sees the same smooth box.
         self.anim = (fb, fb, now, (0.0, 0.0), frame_ts)
 
     @staticmethod
@@ -367,8 +413,7 @@ class Track:
             BOX_EMA_ALPHA * float(r) + (1.0 - BOX_EMA_ALPHA) * o
             for r, o in zip(box, old_target)
         )
-        # Start gliding from the position currently on screen (minus the new
-        # offset that gets added back on top) -> no visual jumps.
+        # Start gliding from the position currently on screen -> no visual jumps.
         off_new = self._offset(vel, now, frame_ts)
         start = tuple(float(s) - o for s, o in zip(shown, off_new))
         self.anim = (start, new_target, now, vel, frame_ts)
@@ -423,8 +468,7 @@ def compute_iou(a, b):
 
 
 def dedupe_detections(dets):
-    """Drops duplicate overlapping boxes (e.g. same plant tagged twice) so only
-    one clean box is shown per plant. Keeps the highest-confidence one."""
+    """Drops duplicate overlapping boxes so only one box is shown per plant."""
     kept = []
     for d in sorted(dets, key=lambda x: x["conf"], reverse=True):
         if all(compute_iou(d["box"], k["box"]) < DEDUPE_IOU for k in kept):
@@ -433,8 +477,7 @@ def dedupe_detections(dets):
 
 
 def tracker_update(detections, now, frame_ts=None):
-    """Global best-first matching: the strongest overlaps are paired first, so
-    boxes keep the same ID/identity instead of swapping between neighbours."""
+    """Global best-first matching so boxes keep the same ID instead of swapping."""
     global next_track_id
     if frame_ts is None:
         frame_ts = now
@@ -467,16 +510,14 @@ def tracker_update(detections, now, frame_ts=None):
 
 def compute_class_counts(snapshot):
     """
-    Counts every confirmed track by class. This does NOT depend on track age
-    or on the current frame content, so the total never drops just because a
-    plant is out of view or its box has faded. Tracks were already validated
-    as lettuce at detection time in inference_thread().
+    Counts every confirmed track by class (only the 4 known classes are counted;
+    anything else still gets a box but doesn't change the totals).
     """
     counts = {}
     for tr in snapshot:
         if not tr.confirmed():
             continue
-        name = model.names.get(tr.best_class(), "").strip().lower()
+        name = class_name_of(tr.best_class())
         if name not in VALID_CLASSES:
             continue
         counts[name] = counts.get(name, 0) + 1
@@ -495,8 +536,7 @@ def _build_session_row():
     for tr in snapshot:
         if not tr.confirmed():
             continue
-        cls_id = tr.best_class()
-        class_name = model.names.get(cls_id, f"class_{cls_id}").strip().lower()
+        class_name = class_name_of(tr.best_class())
         if class_name not in VALID_CLASSES:
             continue
         confirmed.append((tr, class_name))
@@ -839,7 +879,7 @@ def reader_thread():
 
 
 # ======================================================================
-# Inference thread
+# Detection + inference thread
 # ======================================================================
 def extract_box(det):
     try:
@@ -859,9 +899,28 @@ def extract_box(det):
     return None
 
 
+def _store_debug(frame, rows, kept):
+    """Saves the latest raw detections for /api/debug and prints them 1x/second."""
+    global _last_debug_print
+    with debug_lock:
+        debug_info["time"] = datetime.now().isoformat(timespec="seconds")
+        debug_info["frame_shape"] = list(frame.shape)
+        debug_info["raw_count"] = len(rows)
+        debug_info["kept_count"] = kept
+        debug_info["detections"] = rows
+
+    now = time.time()
+    if DEBUG_DETECT and now - _last_debug_print >= 1.0:
+        _last_debug_print = now
+        print(f"[DEBUG] frame={frame.shape} raw={len(rows)} kept={kept}")
+        for r in rows:
+            print(f"[DEBUG]   '{r['raw_name']}' -> '{r['name']}' "
+                  f"conf={r['conf']} => {r['result']}")
+
+
 def detect_lettuce(frame):
-    """Runs the model and returns ONLY detections that pass the strict curly-lettuce
-    filter. Used by both the live stream and /upload so they behave identically.
+    """Runs the model and returns the detections that pass the filter.
+    Used by both the live stream and /upload so they behave identically.
     Never raises on bad input: returns [] instead."""
     if not is_valid_frame(frame):
         return []
@@ -886,26 +945,31 @@ def detect_lettuce(frame):
     else:
         dets = []
 
-    clean = []
+    clean, rows = [], []
     for det in dets:
         cls_id = int(det.cls[0])
-        cls_name = model.names.get(cls_id, "").strip().lower()
-        if cls_name not in VALID_CLASSES:
-            continue
-
-        box = extract_box(det)
-        if box is None:
-            continue
-
+        raw_name = model.names.get(cls_id, "?")
+        cls_name = normalize_name(raw_name)
         conf = float(det.conf[0]) if det.conf is not None else 0.0
+        box = extract_box(det)
+
+        if box is None:
+            rows.append({"raw_name": raw_name, "name": cls_name, "conf": round(conf, 3),
+                         "box": None, "result": "no box"})
+            continue
+
         ok, reason = validate_lettuce_detection(frame, box, conf, cls_name)
+        rows.append({"raw_name": raw_name, "name": cls_name, "conf": round(conf, 3),
+                     "box": list(box), "result": "kept" if ok else reason})
         if not ok:
             _log_reject(reason)
             continue
 
         clean.append({"cls_id": cls_id, "name": cls_name, "conf": conf, "box": box})
 
-    return dedupe_detections(clean)
+    clean = dedupe_detections(clean)
+    _store_debug(frame, rows, len(clean))
+    return clean
 
 
 def inference_thread():
@@ -939,8 +1003,8 @@ def inference_thread():
             clean = detect_lettuce(frame)
             consecutive_errors = 0
 
-            # Only track while a livestream session is active. When nobody is
-            # watching, nothing is counted, so a new stream always starts at 0.
+            # Only track while a livestream session is active (a viewer has
+            # /video_feed open). When nobody is watching, nothing is counted.
             with session_lock:
                 active = session_active
             if active:
@@ -977,9 +1041,7 @@ def draw_tracks_and_summary(frame):
         if not tr.confirmed():
             continue
         cls_id = tr.best_class()
-        name = model.names.get(cls_id, "").strip().lower()
-        if name not in VALID_CLASSES:
-            continue
+        name = class_name_of(cls_id)
 
         # fade in when new, fade out as the memory expires
         fade_in = min(1.0, (now - tr.first_seen) / FADE_IN_SECONDS)
@@ -997,12 +1059,11 @@ def draw_tracks_and_summary(frame):
         if x2 - x1 < 4 or y2 - y1 < 4:
             continue
 
-        base = get_class_color(name)
+        base = get_class_color(name)  # unknown classes get a grey box
         color = tuple(int(c * alpha) for c in base)
         thickness = 3 if age <= STALE_AFTER else 2  # thinner = remembered, not live
 
-        display_name = model.names.get(cls_id, str(cls_id))
-        label = f"#{tr.track_id} {display_name} {tr.smooth_conf * 100:.0f}%"
+        label = f"#{tr.track_id} {name.title()} {tr.smooth_conf * 100:.0f}%"
 
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
 
@@ -1131,11 +1192,12 @@ def analyze_image(frame):
     counts, confs = {}, []
     for d in dets:
         print(f"[Analyze] Accepted: class={d['name']} conf={d['conf']:.3f}")
-        counts[d["name"]] = counts.get(d["name"], 0) + 1
-        confs.append(d["conf"])
+        if d["name"] in VALID_CLASSES:  # totals only use the 4 known classes
+            counts[d["name"]] = counts.get(d["name"], 0) + 1
+            confs.append(d["conf"])
 
     avg_conf = sum(confs) / len(confs) if confs else 0.0
-    return counts, avg_conf
+    return counts, avg_conf, dets
 
 
 def save_scan_to_supabase(counts, avg_conf):
@@ -1162,7 +1224,7 @@ def save_scan_to_supabase(counts, avg_conf):
         return row
 
     if total == 0:
-        print("[Scan] No valid lettuce detected, nothing saved.")
+        print("[Scan] No confident detection, nothing saved.")
         return row
 
     try:
@@ -1183,7 +1245,7 @@ def push_notification(row):
     total = healthy + diseased
 
     if total == 0:
-        title, msg = "Lettuce scan", "No lettuce detected in the latest capture."
+        title, msg = "Lettuce scan", "No confident detection in the latest capture."
     elif diseased == 0:
         title = "All lettuce healthy"
         msg = f"{total} plant(s) scanned, all healthy."
@@ -1321,24 +1383,55 @@ def upload():
         return jsonify({"error": "Invalid image: file is corrupt, empty, or too small."}), 400
 
     try:
-        counts, avg_conf = analyze_image(frame)
+        counts, avg_conf, dets = analyze_image(frame)
+        detections = [
+            {"class": d["name"], "conf": round(d["conf"], 3), "box": list(d["box"])}
+            for d in dets
+        ]
 
-        total_lettuce = sum(counts.values())
-        if total_lettuce == 0:
-            print(
-                "[Upload Error] Rejected: no curly lettuce detected."
-            )
+        total = sum(counts.values())
+        if total == 0:
+            # Not an error any more: tell the app what happened and show raw detections.
+            print(f"[Upload] No confident detection. detections={detections}")
             return jsonify({
-                "error": "Invalid image: no curly lettuce detected. This system only analyzes curly lettuce (healthy, downy mildew, powdery mildew, bacterial leaf spot)."
-            }), 400
+                "ok": True,
+                "classified": False,
+                "note": "No confident detection in this image.",
+                "detections": detections,
+                "result": None,
+            })
 
         row = save_scan_to_supabase(counts, avg_conf)
         push_notification(row)
         print(f"[Upload] Scan done: {counts} avg_conf={avg_conf:.3f}")
-        return jsonify({"ok": True, "result": row})
+        return jsonify({
+            "ok": True,
+            "classified": True,
+            "detections": detections,
+            "result": row,
+        })
     except Exception as e:
         print(f"[Upload] {type(e).__name__}: {e}")
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/debug")
+def debug_api():
+    """Last raw detections and why each was kept or rejected. Open this in a browser."""
+    with debug_lock:
+        return jsonify({
+            **debug_info,
+            "settings": {
+                "strict_filter": STRICT_FILTER,
+                "conf_threshold": CONF_THRESHOLD,
+                "min_conf_healthy": MIN_CONF_HEALTHY,
+                "min_conf_disease": MIN_CONF_DISEASE,
+                "min_frames_to_confirm": MIN_FRAMES_TO_CONFIRM,
+                "imgsz": INFER_IMGSZ,
+            },
+            "model_names": {str(k): v for k, v in model.names.items()},
+            "normalized_names": {str(k): v for k, v in _mapped.items()},
+        })
 
 
 @app.route("/api/notifications")
