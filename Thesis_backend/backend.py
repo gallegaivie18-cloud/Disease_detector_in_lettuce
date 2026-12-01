@@ -27,7 +27,7 @@ app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # reject uploads > 10 MB
 #    on Railway, which is the better option).
 MODEL_PATH = os.environ.get("MODEL_PATH", "best.pt")
 MODEL_URL = os.environ.get(
-    "MODEL_URL", "PASTE_YOUR_GOOGLE_DRIVE_SHARE_LINK_HERE"
+    "MODEL_URL", "https://drive.google.com/file/d/158FSrwhR9T5IKyPUtzs2B5hqNe63oJWL/view?usp=sharing"
 ).strip()
 FORCE_REDOWNLOAD = os.environ.get("FORCE_REDOWNLOAD", "0") == "1"
 
@@ -104,9 +104,9 @@ SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 # The key is read ONLY from the environment (no hardcoded default).
 # Set SUPABASE_URL and SUPABASE_KEY in your Railway variables.
 SUPABASE_URL = os.environ.get(
-    "SUPABASE_URL", "https://jodqigqgnxiakhcdnzlw.supabase.co"
+    "SUPABASE_URL", "https://isslbortjspiazoslkdu.supabase.co"
 )
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_publishable_gmNf9QQAu3kEtyLf9EEv3w_lx0kxYRH")
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
 
