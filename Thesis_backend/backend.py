@@ -256,6 +256,9 @@ for _cid, _n in _mapped.items():
 
 VALID_CLASSES = {name.lower() for name in COLOR_MAP.keys()}
 
+# Class id of "healthy" in your model (used when a disease label fails the color check).
+HEALTHY_CLS_ID = next((i for i, n in _mapped.items() if n == "healthy"), None)
+
 if "healthy" not in {n for n in _mapped.values()}:
     print("[Model] NOTE: your model has no 'healthy' class. Every detection will "
           "be counted as a disease.")
@@ -304,6 +307,36 @@ def frame_has_plant_scene(frame) -> bool:
         return True
     except Exception:
         return True  # never block on a filter crash
+
+
+# ---------- Disease color check ----------
+# A box labelled bacterial leaf spot / downy mildew must actually contain lesion
+# colors (brown / yellow-brown). A box of clean green lettuce has ~0% of them, so
+# it is relabelled "healthy" instead. Measured on your screenshot: the healthy
+# lettuce had 0.00 lesion pixels, the real brown spot had 0.25+.
+# Set DISEASE_COLOR_CHECK=0 to turn this off.
+DISEASE_COLOR_CHECK = os.environ.get("DISEASE_COLOR_CHECK", "1") == "1"
+MIN_LESION_RATIO = float(os.environ.get("MIN_LESION_RATIO", "0.03"))
+LESION_CHECK_CLASSES = {"bacterial leaf spot", "downy mildew"}
+LESION_LO = np.array([5, 50, 50])
+LESION_HI = np.array([34, 255, 255])
+
+
+def lesion_ratio(frame, box):
+    """Fraction of the box covered by brown / yellow-brown pixels. None on error."""
+    try:
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = box
+        x1 = max(0, min(int(x1), w - 1)); x2 = max(0, min(int(x2), w))
+        y1 = max(0, min(int(y1), h - 1)); y2 = max(0, min(int(y2), h))
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, LESION_LO, LESION_HI)
+        return cv2.countNonZero(mask) / float(mask.shape[0] * mask.shape[1])
+    except Exception:
+        return None
 
 
 def validate_lettuce_detection(frame, box, conf, class_name):
@@ -1102,12 +1135,26 @@ def detect_lettuce(frame):
             _log_reject(reason)
             continue
 
+        # Disease label on a box with no lesion colors -> it is really healthy lettuce.
+        if DISEASE_COLOR_CHECK and cls_name in LESION_CHECK_CLASSES:
+            lr = lesion_ratio(frame, box)
+            if lr is not None and lr < MIN_LESION_RATIO:
+                if HEALTHY_CLS_ID is None:
+                    rows[-1]["result"] = f"dropped: no lesion color ({lr:.3f})"
+                    continue
+                rows[-1]["name"] = "healthy"
+                rows[-1]["result"] = (
+                    f"kept (relabelled {cls_name} -> healthy: lesion color {lr:.3f} "
+                    f"< {MIN_LESION_RATIO:.2f})"
+                )
+                cls_id, cls_name = HEALTHY_CLS_ID, "healthy"
+
         clean.append({"cls_id": cls_id, "name": cls_name, "conf": conf, "box": box})
 
     clean = dedupe_detections(resolve_healthy_vs_disease(clean))
     survivors = {tuple(d["box"]) for d in clean}
     for r in rows:
-        if r["result"] == "kept" and r["box"] is not None and tuple(r["box"]) not in survivors:
+        if r["result"].startswith("kept") and r["box"] is not None and tuple(r["box"]) not in survivors:
             r["result"] = "dropped: lost healthy-vs-disease margin or overlap"
     _store_debug(frame, rows, len(clean))
     return clean
@@ -1554,6 +1601,8 @@ def debug_api():
                 "min_conf_disease": MIN_CONF_DISEASE,
                 "min_frames_to_confirm": MIN_FRAMES_TO_CONFIRM,
                 "disease_margin": DISEASE_MARGIN,
+                "disease_color_check": DISEASE_COLOR_CHECK,
+                "min_lesion_ratio": MIN_LESION_RATIO,
                 "agnostic_nms": AGNOSTIC_NMS,
                 "imgsz": INFER_IMGSZ,
             },
