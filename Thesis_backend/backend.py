@@ -20,7 +20,7 @@ from supabase import create_client, Client
 # ======================================================================
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # reject uploads > 10 MB
-MODEL_PATH = os.environ.get("MODEL_PATH", "best.pt")  # e.g. best.onnx for faster CPU
+MODEL_PATH = os.environ.get("MODEL_PATH", "https://drive.google.com/file/d/158FSrwhR9T5IKyPUtzs2B5hqNe63oJWL/view?usp=sharing")  # e.g. best.onnx for faster CPU
 try:
     model = YOLO(MODEL_PATH)
 except Exception as e:
