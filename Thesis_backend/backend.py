@@ -157,8 +157,8 @@ DISEASE_MARGIN = float(os.environ.get("DISEASE_MARGIN", "0.10"))
 DEBUG_DETECT = os.environ.get("DEBUG_DETECT", "1") == "1"
 
 CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.15"))  # model-level floor
-MIN_CONF_HEALTHY = float(os.environ.get("MIN_CONF_HEALTHY", "0.25"))
-MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.30"))
+MIN_CONF_HEALTHY = float(os.environ.get("MIN_CONF_HEALTHY", "0.20"))
+MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.50"))
 # Per-class overrides. Any class not listed here (healthy aside) uses
 # MIN_CONF_DISEASE automatically.
 CLASS_MIN_CONF = {
