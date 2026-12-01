@@ -33,7 +33,8 @@ MODEL_DIR = os.environ.get("MODEL_DIR", "models")          # local folder on the
 MODEL_NAME = os.environ.get("MODEL_NAME", "best.pt")
 MODEL_PATH = os.path.join(MODEL_DIR, MODEL_NAME)
 MODEL_FOLDER_URL = os.environ.get(
- "MODEL_FOLDER_URL", "https://drive.google.com/drive/folders/1EXovnbKXD-91_cK-oRhX3ozvuxzDHrn_?usp=drive_link").strip()
+    "MODEL_FOLDER_URL", "https://drive.google.com/drive/folders/1EXovnbKXD-91_cK-oRhX3ozvuxzDHrn_?usp=drive_link"
+).strip()
 MODEL_URL = os.environ.get(
     "MODEL_URL", "https://drive.google.com/file/d/1UdOJwjaNQ62hagbMkpn-SK6OqOGOcwaN/view?usp=sharing"
 ).strip()
@@ -209,9 +210,11 @@ SAME_OBJECT_IOU = float(os.environ.get("SAME_OBJECT_IOU", "0.50"))
 # Prints raw model output once per second so you can see what the model sees.
 DEBUG_DETECT = os.environ.get("DEBUG_DETECT", "1") == "1"
 
-CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.15"))  # model-level floor
+CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.10"))  # model-level floor (must be <= the two below)
 MIN_CONF_HEALTHY = float(os.environ.get("MIN_CONF_HEALTHY", "0.20"))
-MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.50"))
+# Was 0.50, which hid real diseased leaves in dark frames (they score ~0.3-0.6).
+# Raise it again if you start seeing false disease boxes on healthy lettuce.
+MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.25"))
 # Per-class overrides. Any class not listed here (healthy aside) uses
 # MIN_CONF_DISEASE automatically.
 CLASS_MIN_CONF = {
@@ -369,7 +372,9 @@ def frame_has_plant_scene(frame) -> bool:
 # it is relabelled "healthy" instead. Measured on your screenshot: the healthy
 # lettuce had 0.00 lesion pixels, the real brown spot had 0.25+.
 # Set DISEASE_COLOR_CHECK=0 to turn this off.
-DISEASE_COLOR_CHECK = os.environ.get("DISEASE_COLOR_CHECK", "1") == "1"
+# Now OFF by default: in dark ESP32-CAM frames the brown pixels fall outside the HSV
+# range, so real diseased leaves were being relabelled "healthy". Set to 1 to re-enable.
+DISEASE_COLOR_CHECK = os.environ.get("DISEASE_COLOR_CHECK", "0") == "1"
 MIN_LESION_RATIO = float(os.environ.get("MIN_LESION_RATIO", "0.03"))
 LESION_CHECK_CLASSES = {"bacterial leaf spot", "downy mildew"}
 LESION_LO = np.array([5, 50, 50])
