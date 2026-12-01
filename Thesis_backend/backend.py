@@ -23,7 +23,7 @@ ESP32_CAM_URL = os.environ.get("ESP32_CAM_URL", "http://192.168.1.119:81/stream"
 
 # ---------- Supabase (key comes from environment only) ----------
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://isslbortjspiazoslkdu.supabase.co")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_publishable_gmNf9QQAu3kEtyLf9EEv3w_lx0kxYRH")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
 
@@ -347,12 +347,8 @@ def detect(frame):
         box = extract_box(det)
 
         reason = "kept"
-        if name not in VALID_CLASSES:
-            reason = "class not in whitelist"
-        elif box is None:
+        if box is None:
             reason = "no box"
-        elif not is_exclusive_lettuce(frame, box, conf):
-            reason = "failed lettuce filter (conf or foliage color)"
 
         rows.append({"raw_name": raw_name, "name": name,
                      "conf": round(conf, 3), "box": box, "result": reason})
@@ -637,8 +633,6 @@ def draw_tracks_and_summary(frame):
             continue
         cls_id = tr.best_class()
         name = class_name_of(cls_id)
-        if name not in VALID_CLASSES:
-            continue
 
         x1, y1, x2, y2 = tr.box
         color = get_class_color(name)
@@ -731,23 +725,23 @@ def generate_frames():
 # Scheduled-scan analysis (Notifications / Periodic Scans)
 # ======================================================================
 def analyze_image(frame):
-    # Stage 1: is there lettuce?
     clean, rows = detect(frame)
-    gate_ok, gate_info = lettuce_gate(frame)
-    lettuce_present = bool(clean) or gate_ok
+    gate_ok, gate_info = lettuce_gate(frame)   # informational only, never rejects
     _store_debug(frame, rows, len(clean))
 
-    # Stage 2: disease / health classification (only meaningful if lettuce is present)
     counts, confs = {}, []
-    if lettuce_present:
-        for d in clean:
-            name = class_name_of(d["cls_id"])
+    for d in clean:
+        name = class_name_of(d["cls_id"])
+        if name in VALID_CLASSES:              # stats only use the 4 known classes
             counts[name] = counts.get(name, 0) + 1
             confs.append(d["conf"])
 
     avg_conf = sum(confs) / len(confs) if confs else 0.0
-    info = {"model_detections": len(clean), "color_gate_passed": gate_ok, **gate_info}
-    return counts, avg_conf, lettuce_present, info
+    detections = [{"class": class_name_of(d["cls_id"]), "conf": round(d["conf"], 3),
+                   "box": list(d["box"])} for d in clean]
+    info = {"model_detections": len(clean), "color_gate_passed": gate_ok,
+            "detections": detections, **gate_info}
+    return counts, avg_conf, True, info
 
 
 def save_scan_to_supabase(counts, avg_conf):
@@ -869,26 +863,17 @@ def upload():
     try:
         counts, avg_conf, lettuce_present, info = analyze_image(frame)
 
-        # Stage 1 failed: no lettuce at all
-        if not lettuce_present:
-            print(f"[Upload] Rejected: no lettuce found. {info}")
-            return jsonify({
-                "error": "No lettuce detected in this image. Point the camera at the lettuce.",
-                "details": info
-            }), 400
-
-        # Stage 2: lettuce found -> disease results
         row = save_scan_to_supabase(counts, avg_conf)
         push_notification(row)
         classified = sum(counts.values()) > 0
-        print(f"[Upload] Lettuce found. classified={classified} counts={counts} "
+        print(f"[Upload] Scan done. classified={classified} counts={counts} "
               f"avg_conf={avg_conf:.3f} {info}")
         return jsonify({
             "ok": True,
-            "lettuce_detected": True,
+            "lettuce_detected": bool(info["model_detections"] or info["color_gate_passed"]),
             "classified": classified,
             "note": None if classified else
-                    "Lettuce found, but the model gave no confident disease/healthy result.",
+                    "The model gave no confident detection for this image.",
             "details": info,
             "result": row,
         })
