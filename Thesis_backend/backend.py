@@ -223,7 +223,7 @@ CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.10"))  # model-level 
 MIN_CONF_HEALTHY = 0.20  # HARD-CODED: ignores any Railway variable
 # Was 0.50, which hid real diseased leaves in dark frames (they score ~0.3-0.6).
 # Raise it again if you start seeing false disease boxes on healthy lettuce.
-MIN_CONF_DISEASE = 0.25  # HARD-CODED: ignores any Railway variable
+MIN_CONF_DISEASE = 0.10  # HARD-CODED: ignores any Railway variable
 # Per-class overrides. Any class not listed here (healthy aside) uses
 # MIN_CONF_DISEASE automatically.
 CLASS_MIN_CONF = {
