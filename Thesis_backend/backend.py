@@ -1,5 +1,3 @@
-
-
 import atexit
 import signal
 import re
@@ -144,13 +142,22 @@ ENABLE_LAN_READER = os.environ.get("ENABLE_LAN_READER", "0") == "1"
 # Optional shared secret so random internet traffic cannot spoof ESP32 frames.
 # Set CAM_PUSH_TOKEN in both ESP32 code and Railway env vars if desired.
 CAM_PUSH_TOKEN = os.environ.get("CAM_PUSH_TOKEN", "")
-CAM_ONLINE_TIMEOUT = 10.0  # seconds without a pushed frame before marking camera offline
-CLIENT_IDLE_TIMEOUT = 12.0  # seconds without yielding a frame before ending client
 
-# How long to keep the session (and its disease total) alive after the last
-# viewer disconnects. A viewer who reconnects inside this window (page refresh,
-# network blip) continues the same totals; after it, the session is saved and
-# the next stream starts from zero. 0 = save and reset immediately.
+# ---------- CCTV mode (stream never goes offline by itself) ----------
+# CAM_ONLINE_TIMEOUT only affects the "online/offline" status text. It never
+# closes the stream.
+CAM_ONLINE_TIMEOUT = float(os.environ.get("CAM_ONLINE_TIMEOUT", "30"))
+CLIENT_IDLE_TIMEOUT = 0  # unused now: the stream never ends because of a missing frame
+
+# CCTV mode: the session keeps running even when nobody is watching.
+# It ends ONLY via POST /session/end (or /stream/stop) or when the app exits
+# (SIGTERM / SIGINT / atexit).
+KEEP_STREAM_ALIVE = os.environ.get("KEEP_STREAM_ALIVE", "1") == "1"
+KEEPALIVE_INTERVAL = 1.0  # seconds between repeated frames while the camera is silent
+stream_epoch = 0          # bumped by end_stream() so every open /video_feed closes itself
+
+# Only used when KEEP_STREAM_ALIVE=0: how long to keep the session alive after
+# the last viewer disconnects.
 SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 
 # ---------- Supabase ----------
@@ -195,7 +202,7 @@ MIN_FRAMES_TO_CONFIRM = int(os.environ.get("MIN_FRAMES_TO_CONFIRM", "1"))
 # STRICT_FILTER=0 (default): only a confidence check is applied. Every detection
 #   above the floor gets a box.
 # STRICT_FILTER=1: also applies size / shape / green-ratio / edge-density checks.
-STRICT_FILTER = os.environ.get("STRICT_FILTER", "0") == "1"
+STRICT_FILTER = False  # HARD-CODED: ignores any Railway variable
 
 # Do NOT use class-agnostic NMS: it throws away every overlapping box of a
 # different class, so the model can never show "healthy" and "disease" candidates
@@ -213,10 +220,10 @@ SAME_OBJECT_IOU = float(os.environ.get("SAME_OBJECT_IOU", "0.50"))
 DEBUG_DETECT = os.environ.get("DEBUG_DETECT", "1") == "1"
 
 CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.10"))  # model-level floor (must be <= the two below)
-MIN_CONF_HEALTHY = float(os.environ.get("MIN_CONF_HEALTHY", "0.20"))
+MIN_CONF_HEALTHY = 0.20  # HARD-CODED: ignores any Railway variable
 # Was 0.50, which hid real diseased leaves in dark frames (they score ~0.3-0.6).
 # Raise it again if you start seeing false disease boxes on healthy lettuce.
-MIN_CONF_DISEASE = float(os.environ.get("MIN_CONF_DISEASE", "0.25"))
+MIN_CONF_DISEASE = 0.25  # HARD-CODED: ignores any Railway variable
 # Per-class overrides. Any class not listed here (healthy aside) uses
 # MIN_CONF_DISEASE automatically.
 CLASS_MIN_CONF = {
@@ -376,7 +383,7 @@ def frame_has_plant_scene(frame) -> bool:
 # Set DISEASE_COLOR_CHECK=0 to turn this off.
 # Now OFF by default: in dark ESP32-CAM frames the brown pixels fall outside the HSV
 # range, so real diseased leaves were being relabelled "healthy". Set to 1 to re-enable.
-DISEASE_COLOR_CHECK = os.environ.get("DISEASE_COLOR_CHECK", "0") == "1"
+DISEASE_COLOR_CHECK = False  # HARD-CODED: ignores any Railway variable
 MIN_LESION_RATIO = float(os.environ.get("MIN_LESION_RATIO", "0.03"))
 LESION_CHECK_CLASSES = {"bacterial leaf spot", "downy mildew"}
 LESION_LO = np.array([5, 50, 50])
@@ -914,33 +921,20 @@ def _cancel_end_timer():
 
 
 def on_client_connected():
-    """Called when the FIRST viewer connects. If the previous viewer left only
-    moments ago (grace period still running), the same session continues with
-    its totals. Otherwise a brand-new session starts with every count at zero."""
+    """Called when the FIRST viewer connects.
+    - If a session is already running (CCTV mode keeps it alive), the viewer joins it
+      and sees the same totals.
+    - Otherwise a brand-new session starts with every count at zero."""
     global session_active, session_saved, session_start_time
 
-    with _end_timer_lock:
-        grace_pending = _end_timer is not None
     with session_lock:
-        resumable = grace_pending and session_active and not session_saved
+        resumable = session_active and not session_saved
     if resumable:
         _cancel_end_timer()
-        print("[Session] Viewer reconnected within grace period. Continuing totals.")
+        print("[Session] Viewer joined a running session. Continuing totals.")
         return
 
     _cancel_end_timer()
-
-    # Save any leftover, unsaved session from the previous stream first.
-    with session_lock:
-        leftover = session_active and not session_saved
-        if leftover:
-            session_saved = True
-            session_active = False
-    if leftover:
-        print("[Session] Leftover session found. Saving before starting a new one.")
-        save_session_to_supabase(force=False)
-
-    # Always start fresh: clear tracks, IDs back to #1, totals back to 0.
     with session_lock:
         _reset_session_tracks_locked()      # sets session_start_time = None
         session_active = True
@@ -950,7 +944,7 @@ def on_client_connected():
 
 
 def _finalize_session():
-    """Saves and resets the session once nobody is watching."""
+    """Saves and resets the session once nobody is watching (non-CCTV mode only)."""
     global session_active, session_saved, _end_timer
     with _end_timer_lock:
         _end_timer = None
@@ -973,17 +967,22 @@ def _finalize_session():
 
 
 def on_client_disconnected(last_client: bool):
+    """A viewer leaving does NOT end the session in CCTV mode."""
     global _end_timer
     if not last_client:
         return
 
+    if KEEP_STREAM_ALIVE:
+        print("[Session] Last viewer left. Session keeps running (CCTV mode).")
+        return
+
+    # ---- Old behavior (KEEP_STREAM_ALIVE=0) ----
     with session_lock:
         if not session_active or session_saved:
             return
 
     _cancel_end_timer()
 
-    # No grace period: save and reset right away so the next stream starts at 0.
     if SESSION_GRACE_SECONDS <= 0:
         print("[Session] Last viewer left. Saving and resetting now.")
         threading.Thread(target=_finalize_session, daemon=True).start()
@@ -998,6 +997,25 @@ def on_client_disconnected(last_client: bool):
     with _end_timer_lock:
         _end_timer = timer
     timer.start()
+
+
+def end_stream(reason: str = "user"):
+    """Explicit 'End streaming': closes every open /video_feed, saves the session
+    to Supabase and resets the totals. Returns True if a session was saved."""
+    global session_active, session_saved, stream_epoch
+    _cancel_end_timer()
+    stream_epoch += 1                      # tells every open /video_feed to close
+    with session_lock:
+        if not session_active or session_saved:
+            return False
+        session_saved = True
+        session_active = False
+    print(f"[Session] Stream ended by {reason}. Saving...")
+    save_session_to_supabase(force=False)
+    with session_lock:
+        _reset_session_tracks_locked()
+    print("[Session] Tracker reset. Ready for next session.")
+    return True
 
 
 def flush_active_session_on_exit(reason: str = "exit"):
@@ -1254,8 +1272,8 @@ def inference_thread():
             clean = detect_lettuce(frame)
             consecutive_errors = 0
 
-            # Only track while a livestream session is active (a viewer has
-            # /video_feed open). When nobody is watching, nothing is counted.
+            # Only track while a livestream session is active. In CCTV mode the
+            # session stays active until you end the stream or the app exits.
             with session_lock:
                 active = session_active
             if active:
@@ -1360,10 +1378,17 @@ def draw_tracks_and_summary(frame):
 
 
 # ======================================================================
-# Stream generator
+# Stream generator (CCTV style: never ends because of a camera gap)
 # ======================================================================
 active_clients = 0
 clients_lock = threading.Lock()
+
+
+def _placeholder(text):
+    img = np.zeros((480, 640, 3), np.uint8)
+    cv2.putText(img, text, (40, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                (255, 255, 255), 2, cv2.LINE_AA)
+    return img
 
 
 def generate_frames():
@@ -1378,30 +1403,37 @@ def generate_frames():
         _cancel_end_timer()
     print(f"[Stream] Client connected. Active: {active_clients}")
 
+    my_epoch = stream_epoch
     last_yielded = -1
-    last_active_at = time.time()
+    last_sent_at = 0.0
+    last_good = None  # last annotated frame, resent when the camera goes quiet
 
     try:
-        while True:
+        while stream_epoch == my_epoch:      # ends only on end_stream() / client disconnect
             now = time.time()
-            frame = None
-            fid = last_yielded
-
+            frame, fid = None, last_yielded
             with frame_lock:
                 if latest_frame is not None and frame_id != last_yielded:
                     fid = frame_id
                     frame = latest_frame.copy()
 
-            if frame is None:
-                if (now - last_active_at) >= CLIENT_IDLE_TIMEOUT:
-                    print(
-                        f"[Stream] Client inactive for {CLIENT_IDLE_TIMEOUT:.0f}s. Ending stream."
-                    )
-                    break
-                time.sleep(0.02)
-                continue
+            if frame is not None:
+                draw_tracks_and_summary(frame)
+                last_good = frame
+                last_yielded = fid
+            else:
+                if now - last_sent_at < KEEPALIVE_INTERVAL:
+                    time.sleep(0.02)
+                    continue
+                # Camera is silent: keep the connection open with the last frame
+                if last_good is not None:
+                    frame = last_good.copy()
+                    if not is_camera_online():
+                        cv2.putText(frame, "CAMERA OFFLINE - reconnecting...", (10, 30),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2, cv2.LINE_AA)
+                else:
+                    frame = _placeholder("Waiting for camera...")
 
-            draw_tracks_and_summary(frame)
             ok, buffer = cv2.imencode(
                 ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
             )
@@ -1409,9 +1441,7 @@ def generate_frames():
                 time.sleep(0.02)
                 continue
 
-            last_yielded = fid
-            last_active_at = time.time()
-
+            last_sent_at = time.time()
             yield (
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + buffer.tobytes() + b"\r\n"
@@ -1526,11 +1556,17 @@ HTML_PAGE = """
         body { text-align: center; font-family: Arial, sans-serif; background: #121212; color: #ffffff; }
         h1 { margin-top: 30px; }
         img { border: 4px solid #444; border-radius: 8px; margin-top: 20px; max-width: 95%; }
+        button { margin-top: 16px; padding: 10px 20px; font-size: 16px; border: 0;
+                 border-radius: 6px; background: #c62828; color: #fff; cursor: pointer; }
     </style>
 </head>
 <body>
     <h1>ESP32-CAM Lettuce Detection</h1>
     <img src="/video_feed" alt="YOLO Video Stream">
+    <br>
+    <button onclick="fetch('/session/end', {method: 'POST'}).then(() => alert('Streaming ended and session saved.'))">
+        End streaming
+    </button>
 </body>
 </html>
 """
@@ -1609,6 +1645,34 @@ def video_feed():
     )
 
 
+@app.route("/session/end", methods=["POST"])
+@app.route("/stream/stop", methods=["POST"])
+def end_session_route():
+    """'End streaming' button: closes every open stream, saves and resets the session."""
+    return jsonify({"ended": end_stream("user")})
+
+
+@app.route("/session/status")
+def session_status():
+    """Lets the app show whether a stream/session is running."""
+    with session_lock:
+        active = session_active
+        start = session_start_time
+    with tracks_lock:
+        snapshot = list(tracks)
+    _, _, _, _, _, diseased = split_counts(compute_class_counts(snapshot))
+    with clients_lock:
+        viewers = active_clients
+    return jsonify({
+        "session_active": active,
+        "keep_stream_alive": KEEP_STREAM_ALIVE,
+        "viewers": viewers,
+        "camera_online": is_camera_online(),
+        "duration_seconds": int(time.time() - start) if start else 0,
+        "total_diseases": diseased,
+    })
+
+
 @app.route("/upload", methods=["POST"])
 def upload():
     data = request.get_data()
@@ -1670,6 +1734,8 @@ def debug_api():
                 "min_lesion_ratio": MIN_LESION_RATIO,
                 "agnostic_nms": AGNOSTIC_NMS,
                 "imgsz": INFER_IMGSZ,
+                "keep_stream_alive": KEEP_STREAM_ALIVE,
+                "cam_online_timeout": CAM_ONLINE_TIMEOUT,
             },
             "model_names": {str(k): v for k, v in model.names.items()},
             "normalized_names": {str(k): v for k, v in _mapped.items()},
