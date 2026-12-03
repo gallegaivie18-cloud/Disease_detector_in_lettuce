@@ -155,10 +155,10 @@ SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 # ---------- Supabase ----------
 # Railway variables SUPABASE_URL / SUPABASE_KEY override the defaults below.
 SUPABASE_URL = os.environ.get(
-    "SUPABASE_URL", "https://jodqigqgnxiakhcdnzlw.supabase.co"
+    "SUPABASE_URL", "https://cngaceeugndbtzsbwbuh.supabase.co"
 ).strip()
 SUPABASE_KEY = os.environ.get(
-    "SUPABASE_KEY", "sb_publishable_aBUBA9pGcHeCqoY7roQOeQ_x75IS62V"
+    "SUPABASE_KEY", "sb_publishable_cDVw_O0IDnLoNO1JqB_Xew_oUORz2YL"
 ).strip()
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
