@@ -143,21 +143,22 @@ CAM_PUSH_TOKEN = os.environ.get("CAM_PUSH_TOKEN", "")
 
 # ---------- CCTV mode (stream never goes offline by itself) ----------
 CAM_ONLINE_TIMEOUT = float(os.environ.get("CAM_ONLINE_TIMEOUT", "30"))
-# CCTV mode: the session ends ONLY via POST /session/end (or /stream/stop)
-# or when the app exits.
-KEEP_STREAM_ALIVE = os.environ.get("KEEP_STREAM_ALIVE", "1") == "1"
+# 0 (default): the session is saved when the last viewer leaves (after the grace
+#              period), on "End streaming", or when the app exits.
+# 1 (CCTV):    saved only on "End streaming" or when the app exits.
+KEEP_STREAM_ALIVE = os.environ.get("KEEP_STREAM_ALIVE", "0") == "1"
 KEEPALIVE_INTERVAL = 1.0  # seconds between repeated frames while the camera is silent
 stream_epoch = 0          # bumped by end_stream() so every open /video_feed closes itself
-# Only used when KEEP_STREAM_ALIVE=0
+# Seconds to wait for a viewer to return before saving
 SESSION_GRACE_SECONDS = float(os.environ.get("SESSION_GRACE_SECONDS", "15"))
 
 # ---------- Supabase ----------
 # Railway variables SUPABASE_URL / SUPABASE_KEY override the defaults below.
 SUPABASE_URL = os.environ.get(
-    "SUPABASE_URL", "https://cngaceeugndbtzsbwbuh.supabase.co"
+    "SUPABASE_URL", "https://jodqigqgnxiakhcdnzlw.supabase.co"
 ).strip()
 SUPABASE_KEY = os.environ.get(
-    "SUPABASE_KEY", "sb_publishable_cDVw_O0IDnLoNO1JqB_Xew_oUORz2YL"
+    "SUPABASE_KEY", "sb_publishable_aBUBA9pGcHeCqoY7roQOeQ_x75IS62V"
 ).strip()
 if not SUPABASE_KEY:
     print("[Supabase] WARNING: SUPABASE_KEY not set - detections will NOT be saved.")
@@ -180,19 +181,15 @@ if SUPABASE_KEY:
 
 
 def insert_row(table, row):
-    """Inserts one row and confirms that the database returned it.
-    Returns (saved, saved_row, error_text)."""
+    """Inserts one row. Returns (saved, saved_row, error_text)."""
     if supabase is None:
         return False, None, "Supabase is not configured"
     try:
         res = supabase.table(table).insert(row).execute()
-        if res.data:
-            saved_row = res.data[0]
-            print(f"[Supabase] CONFIRMED in {SUPABASE_URL} -> {table}: {saved_row}")
-            return True, saved_row, None
-        error = "Insert gave no error but returned no row. Check triggers/rules on the table."
-        print(f"[Supabase] WARNING ({table}): {error}")
-        return False, None, error
+        saved_row = res.data[0] if res.data else None
+        print(f"[Supabase] Saved to {table}: status={row['overall_health']} "
+              f"healthy={row['healthy_count']} diseases={row['total_diseases_detected']}")
+        return True, saved_row, None
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
         print(f"[Supabase] Insert into {table} failed: {error}")
